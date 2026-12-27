@@ -1762,7 +1762,7 @@ mod tests {
     fn the_line_family_goes_by_file_name() {
         let cases = [
             (".env", Kind::Env),
-            (r"C:\app\.env.local", Kind::Env),
+            ("C:/app/.env.local", Kind::Env),
             (".ENV.production", Kind::Env),
             ("prod.env", Kind::Env),
             ("a.ini", Kind::Ini),
@@ -1770,7 +1770,7 @@ mod tests {
             ("setup.cfg", Kind::Ini),
             ("nginx.conf", Kind::Ini),
             ("driver.inf", Kind::Ini),
-            (r"C:\r\.editorconfig", Kind::Ini),
+            ("C:/r/.editorconfig", Kind::Ini),
             (".gitconfig", Kind::Ini),
             (".npmrc", Kind::Ini),
             ("Cargo.toml", Kind::Toml),
@@ -1815,10 +1815,10 @@ mod tests {
 
     #[test]
     fn the_json_family_goes_by_file_name() {
-        for p in [r"C:\a\b.json", "x.JSON", "rows.jsonl", "r.ndjson", "tsconfig.jsonc", "c.json5", "m.geojson", "x.har", "site.webmanifest", r"C:\p\.babelrc", ".eslintrc"] {
+        for p in ["C:/a/b.json", "x.JSON", "rows.jsonl", "r.ndjson", "tsconfig.jsonc", "c.json5", "m.geojson", "x.har", "site.webmanifest", "C:/p/.babelrc", ".eslintrc"] {
             assert!(is_json_family(p), "{p}");
         }
-        for p in [r"C:\a\b.txt", "x.log", "a.md", "json", "x.json.bak", ".env", "a.ini", ""] {
+        for p in ["C:/a/b.txt", "x.log", "a.md", "json", "x.json.bak", ".env", "a.ini", ""] {
             assert!(!is_json_family(p), "{p}");
         }
     }

@@ -2155,8 +2155,9 @@ Shown text
 
     #[test]
     fn relative_markdown_links_resolve_against_the_file() {
-        assert_eq!(resolve("docs/My%20Notes.md#top", Some(Path::new(r"C:\repo"))), Target::File(PathBuf::from(r"C:\repo\docs/My Notes.md")));
-        assert_eq!(resolve("C:/x/y.md", None), Target::File(PathBuf::from("C:/x/y.md")));
+        assert_eq!(resolve("docs/My%20Notes.md#top", Some(Path::new("C:/repo"))), Target::File(PathBuf::from("C:/repo/docs/My Notes.md")));
+        let whole = if cfg!(windows) { "C:/x/y.md" } else { "/x/y.md" };
+        assert_eq!(resolve(whole, None), Target::File(whole.into()));
     }
 
     #[test]
@@ -2164,7 +2165,8 @@ Shown text
         for url in ["//host/share/a.md", r"\\host\share\a.md", "%5C%5Chost/a.md", r"/\host/a.md"] {
             assert_eq!(resolve(url, Some(Path::new(r"C:\d"))), Target::Nothing, "{url}");
         }
-        assert_eq!(resolve("a.md", Some(Path::new(r"\\host\share"))), Target::File(PathBuf::from(r"\\host\share\a.md")));
+        let share = Path::new(r"\\host\share");
+        assert_eq!(resolve("a.md", Some(share)), Target::File(share.join("a.md")));
     }
 
     #[test]

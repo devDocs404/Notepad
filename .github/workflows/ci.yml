@@ -24,7 +24,7 @@ jobs:
             echo "::error::crates/suite-* must not know an app"; exit 1
           fi
       - name: Tests
-        run: cargo test --locked -p np-core -p np-editor -p suite-theme -p suite-ui -p suite-platform -p np-viewers -p np-desktop
+        run: cargo test --locked --no-fail-fast -p np-core -p np-editor -p suite-theme -p suite-ui -p suite-platform -p np-viewers -p np-desktop
       - name: Release size (5 MB at most)
         run: |
           cargo build --release --locked -p np-desktop
