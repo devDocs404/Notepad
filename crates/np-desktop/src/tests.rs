@@ -376,7 +376,9 @@ fn layout_choices_move_and_hide_the_parts() {
     let row = t.h.out.tree.iter().find(|n| n.1.role() == Role::ListBoxOption).unwrap().1.bounds().unwrap();
     assert_eq!(row.height(), 24.0);
     t.keys("F11");
-    assert!(pane(&t).is_none() && !t.h.has("Status bar") && t.h.has("Close window"));
+    assert!(pane(&t).is_none() && !t.h.has("Status bar"));
+    // A Mac draws this button itself.
+    assert_eq!(t.h.has("Close window"), !cfg!(target_os = "macos"));
     t.h.type_text("x");
     t.keys("F11");
     assert!(pane(&t).is_some() && t.h.app.tab().modified(), "typing goes on in focus mode");

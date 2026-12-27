@@ -17,7 +17,7 @@ np-viewers = { path = "../np-viewers" }
 suite-platform = { path = "../suite-platform" }
 suite-theme = { path = "../suite-theme" }
 suite-ui = { path = "../suite-ui" }
-winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 softbuffer = "0.4.8"
 accesskit_winit = "0.32.2"
 
