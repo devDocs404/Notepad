@@ -1,6 +1,6 @@
-"""Make assets/emoji.txt, the :shortcode: table of the Markdown preview.
+"""Make crates/np-core/assets/emoji.txt, the :shortcode: table of the Markdown preview.
 
-Usage: gh api emojis | python assets/make_emoji.py > assets/emoji.txt
+Usage: gh api emojis | python crates/np-core/assets/make_emoji.py > crates/np-core/assets/emoji.txt
 
 GitHub's emoji API maps each shortcode to an image URL. For a Unicode emoji,
 the file name of that URL holds its code points (1f680.png, 1f1fa-1f1f8.png).

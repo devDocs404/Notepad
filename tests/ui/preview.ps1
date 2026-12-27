@@ -20,7 +20,7 @@ public static IntPtr Preview(IntPtr main) {
 }
 '@
 
-$Dir = Join-Path $env:TEMP 'renotepad-preview'
+$Dir = Join-Path $env:TEMP 'notepad-preview'
 New-Item -ItemType Directory -Force $Dir | Out-Null
 $Readme = Join-Path $Dir 'README.md'
 [IO.File]::WriteAllText($Readme, "[other file](other.md)`r`n`r`n# Title`r`n`r`nSome **bold** and ``code``.`r`n`r`n- item`r`n- [x] done`r`n`r`n> quoted`r`n`r`n| A | B |`r`n|---|--:|`r`n| 1 | 2 |`r`n`r`n---`r`n`r`n``````r`nfn main() {}`r`n``````r`n")

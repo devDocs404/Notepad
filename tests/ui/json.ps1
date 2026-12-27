@@ -6,7 +6,7 @@
 param([string]$Exe = (Join-Path $PSScriptRoot '..\..\target\debug\Notepad.exe'))
 . "$PSScriptRoot\lib.ps1"
 $script:failed = $false
-$Dir = Join-Path $env:TEMP 'renotepad-json'
+$Dir = Join-Path $env:TEMP 'notepad-json'
 New-Item -ItemType Directory -Force $Dir | Out-Null
 $UNDO = 16; $FORMAT = 30
 Remove-Item $TestKey -Recurse -ErrorAction SilentlyContinue # a setting left by an earlier run
@@ -57,8 +57,7 @@ try {
   Check 'a .jsonl file opens as it is' (Text) '{"a":1}'
   Quit
 
-  New-Item $TestKey -Force | Out-Null
-  Set-ItemProperty $TestKey fFormatJson 0 -Type DWord
+  Set-Settings 'format_json = false'
   Launch 'off.json' $Min
   Check 'with the setting off, a minified .json opens as it is' (Text) $Min
   Quit

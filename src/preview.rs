@@ -83,73 +83,23 @@ pub fn create(parent: HWND, id: usize) -> HWND {
     }
 }
 
-/// GitHub's Markdown colors (github-markdown-css), for the app's theme:
-/// (background, colors). Translucent GitHub colors are blended over the background.
+/// The preview's (background, colors): the active theme.
 fn colors() -> (u32, Colors) {
-    let rgb = theme::rgb;
-    if theme::is_dark() {
-        let bg = rgb(0x0d, 0x11, 0x17);
-        let c = Colors {
-            text: rgb(0xf0, 0xf6, 0xfc),
-            muted: rgb(0x91, 0x98, 0xa1),
-            link: rgb(0x44, 0x93, 0xf8),
-            code_bg: theme::mix(bg, rgb(0x65, 0x6c, 0x76), 0.2),
-            pre_bg: rgb(0x15, 0x1b, 0x23),
-            border: rgb(0x3d, 0x44, 0x4d),
-            border_muted: theme::mix(bg, rgb(0x3d, 0x44, 0x4d), 0.7),
-            mark: theme::mix(bg, rgb(0xbb, 0x80, 0x09), 0.15),
-            alerts: [
-                (rgb(0x1f, 0x6f, 0xeb), rgb(0x44, 0x93, 0xf8)),
-                (rgb(0x23, 0x86, 0x36), rgb(0x3f, 0xb9, 0x50)),
-                (rgb(0x89, 0x57, 0xe5), rgb(0xab, 0x7d, 0xf8)),
-                (rgb(0x9e, 0x6a, 0x03), rgb(0xd2, 0x99, 0x22)),
-                (rgb(0xda, 0x36, 0x33), rgb(0xf8, 0x51, 0x49)),
-            ],
-            syntax: [
-                rgb(0x91, 0x98, 0xa1),
-                rgb(0xff, 0x7b, 0x72),
-                rgb(0xa5, 0xd6, 0xff),
-                rgb(0x79, 0xc0, 0xff),
-                rgb(0xd2, 0xa8, 0xff),
-                rgb(0xff, 0xa6, 0x57),
-                rgb(0x7e, 0xe7, 0x87),
-                rgb(0xaf, 0xf5, 0xb4),
-                rgb(0xff, 0xdc, 0xd7),
-            ],
-        };
-        (bg, c)
-    } else {
-        let bg = rgb(0xff, 0xff, 0xff);
-        let c = Colors {
-            text: rgb(0x1f, 0x23, 0x28),
-            muted: rgb(0x59, 0x63, 0x6e),
-            link: rgb(0x09, 0x69, 0xda),
-            code_bg: theme::mix(bg, rgb(0x81, 0x8b, 0x98), 0.2),
-            pre_bg: rgb(0xf6, 0xf8, 0xfa),
-            border: rgb(0xd1, 0xd9, 0xe0),
-            border_muted: theme::mix(bg, rgb(0xd1, 0xd9, 0xe0), 0.7),
-            mark: rgb(0xff, 0xf8, 0xc5),
-            alerts: [
-                (rgb(0x09, 0x69, 0xda), rgb(0x09, 0x69, 0xda)),
-                (rgb(0x1a, 0x7f, 0x37), rgb(0x1a, 0x7f, 0x37)),
-                (rgb(0x82, 0x50, 0xdf), rgb(0x82, 0x50, 0xdf)),
-                (rgb(0x9a, 0x67, 0x00), rgb(0x9a, 0x67, 0x00)),
-                (rgb(0xd1, 0x24, 0x2f), rgb(0xd1, 0x24, 0x2f)),
-            ],
-            syntax: [
-                rgb(0x59, 0x63, 0x6e),
-                rgb(0xcf, 0x22, 0x2e),
-                rgb(0x0a, 0x30, 0x69),
-                rgb(0x05, 0x50, 0xae),
-                rgb(0x66, 0x39, 0xba),
-                rgb(0x95, 0x38, 0x00),
-                rgb(0x11, 0x63, 0x29),
-                rgb(0x11, 0x63, 0x29),
-                rgb(0x82, 0x07, 0x1e),
-            ],
-        };
-        (bg, c)
-    }
+    let p = theme::palette();
+    let s = p.syntax;
+    let c = Colors {
+        text: p.edit_text,
+        muted: p.text_secondary,
+        link: p.accent,
+        code_bg: p.pressed,
+        pre_bg: p.control,
+        border: p.separator,
+        border_muted: p.line,
+        mark: theme::mix(p.edit_bg, p.warn, 0.25),
+        alerts: [s.constant, p.ok, s.entity, p.warn, p.error].map(|c| (c, c)),
+        syntax: [s.comment, s.keyword, s.string, s.constant, s.entity, s.variable, s.tag, s.inserted, s.deleted],
+    };
+    (p.edit_bg, c)
 }
 
 /// The width in twips that the text has at the control's size, DPI and zoom.
@@ -229,7 +179,7 @@ pub fn render_rtf_stream(h: HWND, rtf_bytes: &[u8]) {
     let raw_str = String::from_utf8_lossy(rtf_bytes);
     let has_explicit_colortbl = raw_str.contains(r"\colortbl");
     let effective_bg = if theme::is_dark() && has_explicit_colortbl {
-        theme::rgb(0xf6, 0xf8, 0xfa)
+        theme::PAPER
     } else {
         bg
     };
@@ -525,7 +475,7 @@ mod tests {
         let parent = unsafe { CreateWindowExW(0, class.as_ptr(), std::ptr::null(), WS_POPUP, 0, 0, 600, 400, null, null, null, std::ptr::null()) };
         let h = create(parent, 1);
         // Written at run time, so the test exe also runs on a PC without the source tree.
-        let docs = std::env::temp_dir().join("renotepad-preview-test");
+        let docs = std::env::temp_dir().join("notepad-preview-test");
         std::fs::create_dir_all(&docs).unwrap();
         std::fs::write(docs.join("icon.png"), include_bytes!("../docs/icon.png")).unwrap();
         render(h, "a ![Logo](icon.png) b", Some(&docs), &[]);
@@ -540,7 +490,7 @@ mod tests {
     fn clicking_a_link_reports_its_url() {
         let _one = RICHEDIT.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            let class = wide("RENotepadPreviewTest");
+            let class = wide("NotepadPreviewTest");
             let wc = WNDCLASSW { lpfnWndProc: Some(record_links), lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
             RegisterClassW(&wc);
             let null = std::ptr::null_mut();

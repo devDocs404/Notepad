@@ -249,9 +249,9 @@ pub fn prompt_password(owner: HWND, filename: &str, err: Option<&str>) -> Option
 
 const STORY: &str = "Fast, native Win32 text editor and document viewer rebuilt in Rust.
 
-Windows 10 Notepad's classic file handling, encodings, line-ending preservation, .LOG journaling, and Find/Replace mechanics paired with Windows 11 styling, tabs, dark mode by default, and native document previews — with no Copilot, no Bing, no sign-in, and no telemetry.
+Windows 10 Notepad's classic file handling, encodings, line-ending preservation, .LOG journaling, and Find/Replace mechanics paired with Windows 11 styling, tabs, light and dark themes, and native document previews — with no Copilot, no Bing, no sign-in, and no telemetry.
 
-Based on RE:Notepad by Nikko Gonzales. MIT licensed.";
+MIT licensed.";
 
 pub fn about(owner: HWND) {
     let text = format!("Version {} \u{b7} by devDocs404\n\n{STORY}", env!("CARGO_PKG_VERSION"));

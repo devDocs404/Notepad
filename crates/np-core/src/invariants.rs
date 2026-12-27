@@ -1,11 +1,11 @@
 //! Property-based invariant tests and regression tests for historical bug fixes.
 //! Uses a deterministic PRNG with zero external dependencies.
 
-use crate::{encoding, frontmatter, json, lines, markdown, mdhtml, quick_open, syntax, undo};
+use crate::{encoding, frontmatter, fuzzy, json, lines, markdown, mdhtml, syntax, undo};
 
-struct Rng(u64);
+pub struct Rng(u64);
 impl Rng {
-    fn new(seed: u64) -> Self { Self(seed) }
+    pub fn new(seed: u64) -> Self { Self(seed) }
     fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
@@ -13,10 +13,10 @@ impl Rng {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     }
-    fn usize(&mut self, bound: usize) -> usize {
+    pub fn usize(&mut self, bound: usize) -> usize {
         if bound == 0 { 0 } else { (self.next_u64() as usize) % bound }
     }
-    fn pick<'a, T>(&mut self, slice: &'a [T]) -> &'a T { &slice[self.usize(slice.len())] }
+    pub fn pick<'a, T>(&mut self, slice: &'a [T]) -> &'a T { &slice[self.usize(slice.len())] }
 }
 
 fn w(s: &str) -> Vec<u16> { s.encode_utf16().collect() }
@@ -244,13 +244,13 @@ fn prop_quick_open_ranking_and_bounds() {
     }
     for q in ["", "app.rs", "SYNTAX", "smk", "pkg", "readme", "iss", "src/app/app", "zzzzzz"] {
         let limit = 1 + rng.usize(15);
-        let res = quick_open::filter_files(&files, q, limit);
+        let res = fuzzy::filter_files(&files, q, limit);
         assert!(res.len() <= limit);
         for &item in &res {
-            assert!(quick_open::fuzzy_score(q, item).is_some());
+            assert!(fuzzy::fuzzy_score(q, item).is_some());
         }
     }
-    assert!(quick_open::fuzzy_score("app.rs", "src/app/app.rs").unwrap() > quick_open::fuzzy_score("app.rs", "src/app/app.rs.bak").unwrap());
+    assert!(fuzzy::fuzzy_score("app.rs", "src/app/app.rs").unwrap() > fuzzy::fuzzy_score("app.rs", "src/app/app.rs.bak").unwrap());
 }
 
 #[test]

@@ -11,6 +11,10 @@ param(
   [string]$Out
 )
 . "$PSScriptRoot\lib.ps1"
+# GitHub answers 60 requests an hour from one address. This one is not counted.
+$left = try { (Invoke-RestMethod 'https://api.github.com/rate_limit' -TimeoutSec 15).rate.remaining } catch { 0 }
+if ($left -lt 5) { 'SKIP update checks: GitHub is out of reach or limits this address for up to an hour'; exit 0 }
+Set-Settings 'check_updates = true'
 Add-Type -Name Dpi -Namespace Z -MemberDefinition '[DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);'
 $script:failed = $false
 
@@ -43,8 +47,8 @@ function Has-GearDot($hwnd) {
   for ($y = $y0; $y -le $y1 -and -not $found; $y++) {
     for ($x = $x0; $x -le $x1; $x++) {
       $c = $bmp.GetPixel($x, $y)
-      # Dark palette accent is rgb(96, 205, 255)
-      if ([Math]::Abs($c.R - 96) -le 12 -and [Math]::Abs($c.G - 205) -le 12 -and [Math]::Abs($c.B - 255) -le 12) {
+      # The dark theme's accent, E89B12
+      if ([Math]::Abs($c.R - 232) -le 12 -and [Math]::Abs($c.G - 155) -le 12 -and [Math]::Abs($c.B - 18) -le 12) {
         $found = $true
         break
       }
@@ -81,7 +85,7 @@ try {
   Check 'Later closes it' ([Q]::Top($p.Id, 'NotepadDialog', [NullString]::Value) -eq [IntPtr]::Zero) $true
   Stop-Process -Id $p.Id -Force
 
-  $p, $main = Launch 'nikkoxgonzales/this-repo-does-not-exist'
+  $p, $main = Launch 'devDocs404/this-repo-does-not-exist'
   Cmd $main 49
   $dlg = Wait-Top $p.Id 'NotepadDialog' 'Check for updates'
   Check 'no release: says it could not check' ($dlg -ne [IntPtr]::Zero) $true

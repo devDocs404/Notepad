@@ -52,3 +52,33 @@ jobs:
           $assets = (Get-ChildItem dist -File).FullName
           if ($assets.Count -ne 5) { throw "expected 5 release files in dist, found $($assets.Count)" }
           gh release create $env:GITHUB_REF_NAME @assets --title "Notepad $v" --notes-file "$env:RUNNER_TEMP/notes.md" --generate-notes
+
+  # The new app for all systems, as a preview next to the release. It can't hold up the release itself.
+  next:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            build: |
+              ./scripts/package-next.ps1 -Arch x64
+              rustup target add aarch64-pc-windows-msvc
+              ./scripts/package-next.ps1 -Arch arm64
+          - os: macos-latest
+            build: bash packaging/macos/build.sh
+          # An old system on purpose: the packages need the glibc that they were built with, or a newer one.
+          - os: ubuntu-22.04
+            build: bash packaging/linux/build.sh
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Build the packages
+        run: ${{ matrix.build }}
+      - name: Add them to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/next/Notepad-next-*

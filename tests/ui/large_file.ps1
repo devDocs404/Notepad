@@ -4,7 +4,7 @@ param(
 )
 . "$PSScriptRoot\lib.ps1"
 $script:failed = $false
-$Dir = Join-Path $env:TEMP ("renotepad-gate-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+$Dir = Join-Path $env:TEMP ("notepad-gate-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 New-Item -ItemType Directory -Path $Dir | Out-Null
 $Big = Join-Path $Dir "huge.log"
 ("INFO line of log data for large file gate test`r`n" * 4000) | Set-Content -Path $Big -Encoding UTF8

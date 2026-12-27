@@ -98,10 +98,23 @@ pub fn noise(n: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::markdown::{self, Options, Picture};
+    use crate::markdown::{self, Colors, Options, Picture};
     use crate::wide;
     use windows_sys::Win32::UI::Controls::EM_SETLIMITTEXT;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    const C: Colors = Colors {
+        text: 0xFCF6F0,
+        muted: 0xA19891,
+        link: 0xF89344,
+        code_bg: 0x2A231F,
+        pre_bg: 0x231B15,
+        border: 0x4D443D,
+        border_muted: 0x3D352F,
+        mark: 0x152227,
+        alerts: [(1, 2), (3, 4), (5, 6), (7, 8), (9, 10)],
+        syntax: [11, 12, 13, 14, 15, 16, 17, 18, 19],
+    };
 
     fn no_picture(_: &str) -> Option<Picture> {
         None
@@ -135,7 +148,7 @@ mod tests {
         const CEILING: u64 = 120_502;
         let md = readme();
         let opts = Options { width: 9000, toggled_details: &[], picture: &no_picture, code_char: 110.0 };
-        let n = allocs(|| markdown::to_rtf(&md, &markdown::tests::C, &opts)).1;
+        let n = allocs(|| markdown::to_rtf(&md, &C, &opts)).1;
         assert!(n <= CEILING, "to_rtf made {n} allocations, ceiling {CEILING}");
     }
 
@@ -153,7 +166,7 @@ mod tests {
     #[test]
     fn quick_open_4000_allocations_stay_under_ceiling() {
         let files: Vec<String> = (0..4000).map(|i| format!("src/module_{}/file_{}.rs", i % 40, i)).collect();
-        let (_, n) = allocs(|| crate::quick_open::filter_files(&files, "file_399", 60));
+        let (_, n) = allocs(|| np_core::fuzzy::filter_files(&files, "file_399", 60));
         assert!(n <= 20, "quick_open filter_files made {n} allocations, ceiling 20");
     }
 
@@ -162,7 +175,7 @@ mod tests {
     fn perf_report() {
         let md = readme();
         let opts = Options { width: 9000, toggled_details: &[], picture: &no_picture, code_char: 110.0 };
-        let c = &markdown::tests::C;
+        let c = &C;
         let (rtf, a) = allocs(|| markdown::to_rtf(&md, c, &opts));
         row("md_to_rtf_200k", min_ms(10, || markdown::to_rtf(&md, c, &opts)), a);
         println!("  rtf size {} bytes", rtf.len());
@@ -192,8 +205,8 @@ mod tests {
         let (_, a) = allocs(|| sc.get(1, crate::syntax::Kind::Python, &py_u16, vp_from, vp_to).len());
         row("syntax_py_500k_cached", min_ms(1000, || sc.get(1, crate::syntax::Kind::Python, &py_u16, vp_from, vp_to).len()), a);
         let qo_files: Vec<String> = (0..4000).map(|i| format!("src/module_{}/file_{}.rs", i % 40, i)).collect();
-        let (_, a) = allocs(|| crate::quick_open::filter_files(&qo_files, "file_399", 60));
-        row("quick_open_filter_4000", min_ms(20, || crate::quick_open::filter_files(&qo_files, "file_399", 60)), a);
+        let (_, a) = allocs(|| np_core::fuzzy::filter_files(&qo_files, "file_399", 60));
+        row("quick_open_filter_4000", min_ms(20, || np_core::fuzzy::filter_files(&qo_files, "file_399", 60)), a);
 
         unsafe {
             let null = std::ptr::null_mut();

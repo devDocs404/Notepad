@@ -595,6 +595,7 @@ impl Explorer {
     pub fn notify(&mut self, lparam: LPARAM) -> (LRESULT, Option<Action>) {
         let hdr = unsafe { &*(lparam as *const NMHDR) };
         match hdr.code {
+            NM_CUSTOMDRAW => (unsafe { draw_row(lparam) }, None),
             TVN_ITEMEXPANDINGW => {
                 let nm = unsafe { &*(lparam as *const NMTREEVIEWW) };
                 if nm.action & TVE_EXPAND != 0 {
@@ -1208,6 +1209,33 @@ fn watch(hwnd: usize, gen: u32, root: PathBuf, stop: Arc<AtomicBool>) {
     }
 }
 
+/// NM_CUSTOMDRAW: the selected and the hovered row in the theme's colors. The
+/// control draws the rest, but its own row colors are always Windows' grey.
+unsafe fn draw_row(lparam: LPARAM) -> LRESULT {
+    let cd = &mut *(lparam as *mut NMTVCUSTOMDRAW);
+    if theme::system_colors() {
+        return CDRF_DODEFAULT as LRESULT;
+    }
+    match cd.nmcd.dwDrawStage {
+        CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
+        CDDS_ITEMPREPAINT => {
+            let p = theme::palette();
+            let state = cd.nmcd.uItemState;
+            cd.clrText = p.text;
+            cd.clrTextBk = if state & CDIS_SELECTED != 0 {
+                p.pressed
+            } else if state & CDIS_HOT != 0 {
+                p.hover
+            } else {
+                p.surface
+            };
+            cd.nmcd.uItemState &= !(CDIS_SELECTED | CDIS_HOT | CDIS_FOCUS);
+            CDRF_DODEFAULT as LRESULT
+        }
+        _ => CDRF_DODEFAULT as LRESULT,
+    }
+}
+
 /// The relative names in a FILE_NOTIFY_INFORMATION chain of `len` bytes.
 fn notify_names(buf: &[u32], len: usize) -> Vec<String> {
     let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, len.min(buf.len() * 4)) };
@@ -1315,7 +1343,7 @@ mod tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("renotepad-explorer-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("notepad-explorer-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

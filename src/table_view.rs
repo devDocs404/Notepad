@@ -572,32 +572,18 @@ struct TableColors {
 }
 
 fn table_colors() -> TableColors {
-    if theme::is_dark() {
-        TableColors {
-            canvas: theme::rgb(24, 24, 24),
-            odd_row: theme::rgb(29, 29, 31),
-            selected_row: theme::rgb(38, 79, 120),
-            row_divider: theme::rgb(44, 44, 44),
-            text: theme::rgb(230, 230, 230),
-            selected_text: theme::rgb(255, 255, 255),
-            header_bg: theme::rgb(37, 37, 38),
-            header_text: theme::rgb(228, 228, 228),
-            header_sep: theme::rgb(56, 56, 56),
-            header_border: theme::rgb(58, 58, 58),
-        }
-    } else {
-        TableColors {
-            canvas: theme::rgb(255, 255, 255),
-            odd_row: theme::rgb(248, 249, 251),
-            selected_row: theme::rgb(218, 234, 250),
-            row_divider: theme::rgb(232, 232, 232),
-            text: theme::rgb(31, 31, 31),
-            selected_text: theme::rgb(20, 20, 20),
-            header_bg: theme::rgb(243, 243, 243),
-            header_text: theme::rgb(31, 31, 31),
-            header_sep: theme::rgb(220, 220, 220),
-            header_border: theme::rgb(216, 216, 216),
-        }
+    let p = theme::palette();
+    TableColors {
+        canvas: p.edit_bg,
+        odd_row: theme::mix(p.edit_bg, p.control, 0.5),
+        selected_row: p.selection,
+        row_divider: p.line,
+        text: p.edit_text,
+        selected_text: p.edit_text,
+        header_bg: p.control,
+        header_text: p.text,
+        header_sep: p.line,
+        header_border: p.separator,
     }
 }
 
@@ -798,7 +784,7 @@ impl TableState {
                     bottom,
                 };
                 if active {
-                    theme::round_rect(hdc, tr, self.s(4), false, p.surface, p.strip);
+                    theme::round_rect(hdc, tr, self.s(p.radius / 2), false, p.surface, p.strip);
                     let acc = RECT {
                         left: tr.left + self.s(8),
                         top: tr.bottom - self.s(2),
@@ -808,7 +794,7 @@ impl TableState {
                     SetDCBrushColor(hdc, p.accent);
                     FillRect(hdc, &acc, GetStockObject(DC_BRUSH) as HBRUSH);
                 } else if hovered {
-                    theme::round_rect(hdc, tr, self.s(4), false, p.hover, p.strip);
+                    theme::round_rect(hdc, tr, self.s(p.radius / 2), false, p.hover, p.strip);
                 }
                 SetTextColor(hdc, if active { p.text } else { p.text_secondary });
                 let mut tr_text = tr;
@@ -1425,7 +1411,7 @@ mod tests {
             let mut zw = zip::ZipWriter::new(&mut buf);
             let opts = zip::write::SimpleFileOptions::default();
             zw.start_file("hello.txt", opts).unwrap();
-            zw.write_all(b"Hello RE:Notepad!").unwrap();
+            zw.write_all(b"Hello Notepad!").unwrap();
             zw.start_file("dir/notes.md", opts).unwrap();
             zw.write_all(b"# Title\nBody\n").unwrap();
             zw.finish().unwrap();
@@ -1447,7 +1433,7 @@ mod tests {
     #[test]
     fn calamine_extracts_multi_sheet_xlsx() {
         use std::io::Write;
-        let tmp = std::env::temp_dir().join("renotepad_test_sheets.xlsx");
+        let tmp = std::env::temp_dir().join("notepad_test_sheets.xlsx");
         {
             let file = std::fs::File::create(&tmp).unwrap();
             let mut zw = zip::ZipWriter::new(file);

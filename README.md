@@ -5,7 +5,7 @@
 # Notepad
 
 **A fast, native Win32 text editor for Windows 10 and 11 — classic Notepad behavior rebuilt in Rust with Windows 11 styling and native document previews.**
-Dark mode by default. Single executable. No Copilot, no Bing, no sign-in, no telemetry.
+Light and dark themes you can edit. Single executable. No Copilot, no Bing, no sign-in, no telemetry.
 
 [**Download**](https://github.com/devDocs404/Notepad/releases/latest) ·
 [Features](#features) ·
@@ -25,7 +25,8 @@ Dark mode by default. Single executable. No Copilot, no Bing, no sign-in, no tel
 |---|:---:|:---:|:---:|
 | Classic Notepad behavior (encodings, `.LOG`, line endings) | ✓ | Partial | ✓ |
 | Tabs | | ✓ | ✓ |
-| Dark mode | | ✓ | ✓ (default) |
+| Dark mode | | ✓ | ✓ |
+| Theme files, applied as you save | | | ✓ |
 | Windows 11 native chrome | | ✓ | ✓ |
 | Syntax highlighting | | | ✓ (config & code) |
 | Markdown support | | Formatting toolbar | Read-only preview |
@@ -37,7 +38,8 @@ Notepad combines the predictable file handling and instant startup of classic Wi
 
 ## Features
 
-- **Native Windows 11 UI:** Custom-drawn Win32/GDI title bar with tabs, flat File / Edit / View menu bar, settings gear, status bar, 16 px editor margins, auto-hiding scrollbars, and Windows 11-style dialogs with system accent buttons. Dark mode is enabled by default with one-click switching to light mode.
+- **Native Windows 11 UI:** Custom-drawn Win32/GDI title bar with tabs, flat File / Edit / View menu bar, settings gear, status bar, 16 px editor margins, auto-hiding scrollbars, and Windows 11-style dialogs.
+- **Themes:** Follows Windows light or dark, or stays on one. *Settings › Theme › New theme from this one* makes a small text file; save it and every open window changes at once. Themes are `.toml` files in `%APPDATA%\devDocs404\Notepad\themes`, easy to copy to another PC.
 - **Tabs & Session Restore:** Unsaved tabs display a modified indicator dot; opening an already-open file switches directly to its tab. With *Settings › Restore previous session* enabled (on by default), open tabs, untitled scratch buffers, unsaved edits, cursor positions, and scroll positions are saved automatically (including background crash-recovery snapshots) and restored on reopen without overwriting files on disk.
 - **File operations:** New tab, New window, Open, Open folder, Quick Open (`Ctrl+Shift+P`), Recent files, Save, Save as (with encoding picker), Save all, Page setup, Print, Close tab, and Close window.
 - **Editing:** Multi-step Undo/Redo (`Ctrl+Z` / `Ctrl+Y`), Find, Find next/previous, Replace, Go to line, Time/Date (`F5`), Duplicate line (`Ctrl+D`), Format JSON (`Shift+Alt+F`), bracket pair highlighting (`()`, `[]`, `{}`), and indentation-aware `Tab` / `Shift+Tab`.
@@ -144,7 +146,7 @@ Key compatibility details:
 Download the latest binaries from [GitHub Releases](https://github.com/devDocs404/Notepad/releases/latest) (Windows 10 / 11, **x64** and **ARM64**):
 
 - **Installer (recommended):** `Notepad-x.y.z-setup.exe` (x64) or `Notepad-x.y.z-arm64-setup.exe` (ARM64). Installs per-user without admin privileges (all-users mode also supported), registers file associations for *Open with* and *Default apps*, and adds Start menu and uninstall entries (without shadowing Windows' built-in `notepad.exe` in `App Paths`).
-- **Portable:** `Notepad-x.y.z-portable.zip` (x64) or `Notepad-x.y.z-arm64-portable.zip` (ARM64). Extract anywhere and run `Notepad.exe`. Settings are stored in `HKCU\Software\devDocs404\Notepad`.
+- **Portable:** `Notepad-x.y.z-portable.zip` (x64) or `Notepad-x.y.z-arm64-portable.zip` (ARM64). Extract anywhere and run `Notepad.exe`. Settings are in `%APPDATA%\devDocs404\Notepad\settings.toml`; window position, folders and recent files are in `HKCU\Software\devDocs404\Notepad`.
 
 Every release includes `SHA256SUMS.txt` for verification. Until code signing is active, Windows SmartScreen may prompt on first launch (*More info › Run anyway*).
 
@@ -193,7 +195,7 @@ Hot-path microbenchmarks (`cargo test --release perf_report -- --ignored --nocap
 | `quick_open_filter_4000` (fuzzy-rank 4,000 folder paths) | 0.55 ms | 5 |
 | `detect_5mb` / `decode_5mb` (UTF-8 detect + decode) | 0.30 ms / 5.33 ms | 0 / 1 |
 
-Steady-state syntax repaints reuse scratch buffers and the viewport span cache with zero heap allocations, guarded by allocation ratchets in `src/perf.rs` and deterministic property/invariant tests in `src/invariants.rs`.
+Steady-state syntax repaints reuse scratch buffers and the viewport span cache with zero heap allocations, guarded by allocation ratchets in `src/perf.rs` and deterministic property/invariant tests in `crates/np-core/src/invariants.rs`.
 
 ## Known limits
 
@@ -244,12 +246,13 @@ pwsh tests/ui/installer.ps1  # installer registration & uninstall
 
 - `src/main.rs`, `src/app/`: entry point, message loop, tabs, menus, painting, file I/O, find/replace, and folder pane integration.
 - `src/chrome.rs`, `src/status.rs`, `src/content_dialog.rs`: Windows 11-style title bar, menu bar, status bar, and dialogs.
-- `src/markdown.rs`, `src/preview.rs`, `src/frontmatter.rs`, `src/mdhtml.rs`, `src/highlight.rs`: Markdown-to-RTF renderer and read-only RichEdit preview.
+- `crates/np-core/`: everything that needs no window, for every system: text, encodings, undo, search, JSON, syntax colours, Markdown-to-RTF, sessions, fuzzy file matching, and the large-file text buffer for the coming editor.
+- `crates/np-desktop/`: the new app for Windows, macOS and Linux, not released yet. It uses `crates/np-editor/` (editor), `crates/np-viewers/` (documents), `crates/suite-ui/` (widgets) and `crates/suite-platform/` (dialogs, printing). Try it with `cargo run --release -p np-desktop`. It keeps its own settings and does not touch those of the current app.
+- `crates/suite-theme/`: theme model, theme files and contrast checks.
+- `src/preview.rs`: read-only RichEdit Markdown preview.
 - `src/explorer.rs`: directory tree, background listing, and `ReadDirectoryChangesW` file watcher.
-- `src/syntax.rs`: viewport lexers and `SpanCache` for config and programming languages.
-- `src/quick_open.rs`: zero-allocation fuzzy file switcher (`Ctrl+Shift+P`).
-- `src/invariants.rs`, `src/perf.rs`: deterministic property tests, bug-hunt regressions, and allocation ratchets.
-- `src/encoding.rs`, `src/text.rs`, `src/lines.rs`, `src/json.rs`, `src/undo.rs`: core text, encoding, and formatting logic.
+- `src/quick_open.rs`: fuzzy file switcher (`Ctrl+Shift+P`).
+- `src/perf.rs`: allocation ratchets and the speed report.
 - `src/theme.rs`, `src/print.rs`, `src/filedlg.rs`, `src/settings.rs`, `src/jumplist.rs`, `src/update.rs`: Win32 integration modules.
 - `assets/`: application icon (`Notepad.ico`)
 - `installer/Notepad.iss`: Inno Setup installer definition.
@@ -266,7 +269,7 @@ This program will not transfer any information to other networked systems unless
 
 ## Credits
 
-- Based on [RE:Notepad](https://github.com/nikkoxgonzales/RENotepad) by Nikko Gonzales (MIT licensed).
+- Thanks to Nikko Gonzales for [RE:Notepad](https://github.com/nikkoxgonzales/RENotepad) (MIT licensed), where this project started.
 - [REA](https://github.com/morluto/rea) and [Ghidra](https://ghidra-sre.org/) for reverse-engineering analysis.
 - [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) for Markdown parsing.
 - [Inno Setup](https://jrsoftware.org/isinfo.php) for the Windows installer.
@@ -274,4 +277,4 @@ This program will not transfer any information to other networked systems unless
 
 ## License
 
-[MIT](LICENSE) © 2026 devDocs404 & Nikko Gonzales
+[MIT](LICENSE)

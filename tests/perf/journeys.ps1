@@ -31,7 +31,7 @@ param(
 . "$PSScriptRoot\..\ui\lib.ps1"
 $Exe = (Resolve-Path $Exe).Path
 
-$Dir = Join-Path $env:TEMP 'renotepad-perf'
+$Dir = Join-Path $env:TEMP 'notepad-perf'
 New-Item -ItemType Directory -Force $Dir | Out-Null
 $Big = Join-Path $Dir 'big.txt'
 $Md = Join-Path $Dir 'README.md'
@@ -198,8 +198,7 @@ for ($r = 0; $r -lt $Runs; $r++) {
 
   # Word wrap on, a tall window, the focus in the editor (WM_SETFOCUS: the
   # control makes its caret and sends caret events, as when a user types).
-  New-Item $TestKey -Force | Out-Null
-  Set-ItemProperty $TestKey fWrap 1 -Type DWord
+  Set-Settings 'word_wrap = true'
   $a = Start-App $Wrapped
   Show-Ghost $a.Main 1000 1040
   $e = [Q]::VisibleEdit($a.Main)

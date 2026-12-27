@@ -1,11 +1,11 @@
 # Windows 10 Notepad — behavior spec
 
-What RENotepad reproduces, and the evidence behind each rule. Written from
+What this app reproduces, and the evidence behind each rule. Written from
 reverse engineering. Contains behaviors only, no Microsoft code.
 
-RENotepad keeps these *behaviors* but wears the Windows 11 *look*: tabs in the
+This app keeps these *behaviors* but wears the Windows 11 *look*: tabs in the
 title bar, a flat menu bar, the Win11 status bar. Where tabs change a rule, it
-says so below (*RENotepad:*).
+says so below (*This app:*).
 
 ## Reference binary
 
@@ -106,7 +106,7 @@ In this order:
 - On New, Open, drag-drop and close: "Do you want to save changes to
   <path|Untitled>?" with Save / Don't Save / Cancel. *(Wording recalled, not
   observed.)*
-  *RENotepad:* New, Open and drag-drop open a tab instead (Open reuses an
+  *This app:* New, Open and drag-drop open a tab instead (Open reuses an
   untouched Untitled tab and switches to a file that's already open), so the
   prompt comes when a modified tab or the window is closed. Closing the last
   tab closes the window, as in Windows 11.
@@ -119,7 +119,7 @@ In this order:
 These are the value names Win10 uses:
 
 - Font: `lfFaceName` and the other `lf*` fields, plus `iPointSize`
-  (tenths of a point). RENotepad defaults to Consolas 11 (*recalled, not
+  (tenths of a point). This app defaults to Consolas 11 (*recalled, not
   observed*). The binary itself contains the string `Lucida Console`, which is
   the classic default and is likely the fallback.
 - View: `fWrap`, `StatusBar`.
@@ -128,7 +128,7 @@ These are the value names Win10 uses:
   (thousandths of an inch).
 - Find state: as listed under Find / Replace.
 
-RENotepad uses the **same names under `HKCU\Software\RENotepad`**, so it
+This app uses the **same names under `HKCU\Software\devDocs404\Notepad`**, so it
 never touches the real Notepad's settings. It adds `fDarkMode` and
 `fMaximized`.
 

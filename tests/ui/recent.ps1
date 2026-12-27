@@ -6,6 +6,8 @@
 # - A recent entry for a missing file is removed when picked, but not when its
 #   folder is missing too (an unplugged drive). Reopening an open file puts it
 #   on top. Clear empties the list.
+# With "Show recently opened items" off, Windows shows no such list and the
+# import adds nothing: then the check of what it adds is skipped.
 # Usage: pwsh tests/ui/recent.ps1 [-Exe ...]
 param([string]$Exe = (Join-Path $PSScriptRoot '..\..\target\debug\Notepad.exe'))
 . "$PSScriptRoot\lib.ps1"
@@ -14,7 +16,7 @@ $script:failed = $false
 
 $stamp = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $from = "Notepad.Test.RecentFrom.$stamp"
-$dir = Join-Path ([IO.Path]::GetTempPath()) "renotepad-recent-$stamp"
+$dir = Join-Path ([IO.Path]::GetTempPath()) "notepad-recent-$stamp"
 New-Item -ItemType Directory $dir | Out-Null
 $a, $b, $gone, $own = 'a.txt', 'b.txt', 'gone.txt', 'own.txt' | % { $p = Join-Path $dir $_; Set-Content $p 'x'; $p }
 
@@ -34,13 +36,18 @@ $p = $null
 try {
   foreach ($f in $a, $b, $gone) { [Pins.L]::Use($from, $f) }
   Remove-Item $gone # used, then deleted
+  $shows = [Pins.L]::Shows($from)
   Set-Recent @($own)
 
   $p, $main = Start-App
-  Wait-Until { (Get-ItemProperty $Key -EA SilentlyContinue).fRecentImported -eq 1 -and (Recent).Count -gt 1 }
-  $got = Recent
+  Wait-Until { (Get-ItemProperty $Key -EA SilentlyContinue).fRecentImported -eq 1 -and (@(Recent).Count -gt 1 -or -not $shows) }
+  $got = @(Recent)
   Check 'import: own entry stays on top' $got[0] $own
-  Check 'import: adds the 2 files that exist' (($got | Select -Skip 1 | Split-Path -Leaf | Sort) -join ',') 'a.txt,b.txt'
+  if ($shows) {
+    Check 'import: adds the 2 files that exist' (($got | Select -Skip 1 | Split-Path -Leaf | Sort) -join ',') 'a.txt,b.txt'
+  } else {
+    'SKIP import: adds the 2 files that exist (Show recently opened items is off in Windows)'
+  }
   Check 'import: marks itself done' (Get-ItemProperty $Key).fRecentImported 1
   Stop-Process -Id $p.Id -Force; Start-Sleep -Milliseconds 300
 

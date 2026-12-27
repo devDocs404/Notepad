@@ -450,11 +450,7 @@ impl PdfState {
             let old_bmp = SelectObject(mem, bmp);
 
             let p = theme::palette();
-            let canvas_bg = if theme::is_dark() {
-                theme::rgb(30, 30, 30)
-            } else {
-                theme::rgb(235, 235, 235)
-            };
+            let canvas_bg = p.control;
             SetDCBrushColor(mem, canvas_bg);
             FillRect(mem, &rc, GetStockObject(DC_BRUSH) as HBRUSH);
 
@@ -477,11 +473,7 @@ impl PdfState {
             let sx = self.scroll_x;
             let sy = self.scroll_y;
             let scale = self.effective_scale;
-            let border_col = if theme::is_dark() {
-                theme::rgb(16, 16, 16)
-            } else {
-                theme::rgb(195, 195, 195)
-            };
+            let border_col = p.separator;
 
             for (i, doc_r) in rects.iter().enumerate() {
                 let scr_r = RECT {

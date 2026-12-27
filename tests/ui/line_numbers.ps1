@@ -70,8 +70,8 @@ try {
   # Close cleanly so settings save, then relaunch to confirm persistence.
   [Q]::PostMessageW($main, $WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
   $p.WaitForExit(5000) | Out-Null
-  $saved = (Get-ItemProperty $TestKey -ErrorAction SilentlyContinue).fLineNumbers
-  Check 'fLineNumbers saved to registry' $saved 0
+  $saved = (Get-Content "$env:NOTEPAD_CONFIG_DIR\settings.toml") -contains 'line_numbers = false'
+  Check 'line_numbers saved to settings.toml' $saved $true
 
   $p, $main = Launch
   $gutter = Find-Gutter $main

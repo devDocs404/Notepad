@@ -2,7 +2,7 @@
 name = "notepad"
 version = "0.16.0"
 edition = "2021"
-authors = ["devDocs404", "Nikko Gonzales"]
+authors = ["devDocs404"]
 description = "Notepad: Fast, native Win32 text editor and document viewer rebuilt in Rust, with Windows 11 styling and Markdown preview. Dark by default."
 license = "MIT"
 repository = "https://github.com/devDocs404/Notepad"
@@ -67,13 +67,12 @@ windows = { version = "0.62", features = [
 # Already pulled in by `windows`; named here because the #[interface] macro
 # (jumplist.rs, the shell's undocumented jump list object) refers to it.
 windows-core = "0.62"
-# The Markdown preview (markdown.rs). No default features: no HTML writer, no SIMD.
-pulldown-cmark = { version = "0.13.6", default-features = false }
 # Phase 2 native document & archive viewers (pure Rust, minimal features).
 calamine = "0.40"
 docx-lite = "0.2"
 zip = { version = "9", default-features = false, features = ["deflate"] }
-suite-tokens = { path = "vendor/suite-tokens" }
+np-core = { path = "crates/np-core" }
+suite-theme = { path = "crates/suite-theme" }
 
 [build-dependencies]
 # Compiles the generated .rc (icon + version info) with the Windows SDK's rc.exe.
@@ -85,3 +84,21 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# It fills and blends pixels: a full HD repaint is twice as fast as with "s".
+[profile.release.package.np-editor]
+opt-level = 3
+[profile.release.package.suite-ui]
+opt-level = 3
+# Large Markdown files open eight times as fast.
+[profile.release.package.np-viewers]
+opt-level = 3
+
+# The core's tests go through a lot of text: 20 s without this, 5 s with it.
+[profile.dev.package.np-core]
+opt-level = 2
+
+[workspace]
+members = ["crates/np-core", "crates/np-desktop", "crates/np-editor", "crates/np-viewers", "crates/suite-platform", "crates/suite-theme", "crates/suite-ui"]
+# Plain `cargo test` and `cargo build` cover the app and its crates.
+default-members = [".", "crates/np-core", "crates/np-desktop", "crates/np-editor", "crates/np-viewers", "crates/suite-platform", "crates/suite-theme", "crates/suite-ui"]

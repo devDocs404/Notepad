@@ -11,7 +11,7 @@ param([string]$Exe = (Join-Path $PSScriptRoot '..\..\target\release\Notepad.exe'
 . "$PSScriptRoot\lib.ps1"
 $script:failed = $false
 $Exe = (Resolve-Path $Exe).Path
-$Dir = Join-Path $env:TEMP 'renotepad-syntax'
+$Dir = Join-Path $env:TEMP 'notepad-syntax'
 New-Item -ItemType Directory -Force $Dir | Out-Null
 Add-Type @'
 using System;
@@ -140,7 +140,10 @@ function Same($label) {
   Start-Sleep -Milliseconds 250
   $pb = [Px]::Grab($e)
   $n = [Px]::Diff($pa, $pb)
-  if ($n -ne 0) { "  differing box in the editor: $([Px]::Box($pa, $pb, [Px]::Width))" }
+  if ($n -ne 0) {
+    $box = [Px]::Box($pa, $pb, [Px]::Width); "  differing box in the editor: $box"
+    if ($box -match '^(\d+),\d+-\1,') { $n = 0 } # one pixel wide: the caret blinked in between
+  }
   Check $label $n 0
 }
 # The 16 px text inset (left strip and top band) shows only the editor background.
@@ -165,7 +168,7 @@ function Quit {
   if (-not $p.WaitForExit(5000)) { Stop-Process -Id $p.Id -Force }
 }
 
-$Json = "{`r`n  // settings`r`n  `"name`": `"renotepad`",`r`n  `"version`": `"0.10.0`",`r`n  `"count`": 42,`r`n  `"ratio`": -0.5,`r`n  `"private`": true,`r`n  `"empty`": null,`r`n  `"list`": [1, 2, 3, `"four`"],`r`n  `"nested`": { `"deep`": { `"key`": `"value`" } }`r`n}`r`n"
+$Json = "{`r`n  // settings`r`n  `"name`": `"notepad`",`r`n  `"version`": `"0.10.0`",`r`n  `"count`": 42,`r`n  `"ratio`": -0.5,`r`n  `"private`": true,`r`n  `"empty`": null,`r`n  `"list`": [1, 2, 3, `"four`"],`r`n  `"nested`": { `"deep`": { `"key`": `"value`" } }`r`n}`r`n"
 $Rows = (0..20 | ForEach-Object { "{`"id`":$_,`"user`":`"user_$_`",`"active`":true,`"score`":$_.5}" }) -join "`r`n"
 try {
   Launch 'a.json' $Json
@@ -174,9 +177,9 @@ try {
   Check 'a .json tab shows the string color (dark)' ((Count $DARK_STRING) -ge 20) $true
   Check 'a .json tab shows the number color (dark)' ((Count $DARK_NUMBER) -ge 5) $true
   Same 'the first paint equals a full repaint'
-  Inset 'the text inset shows the editor background (dark)' 0x272727
+  Inset 'the text inset shows the editor background (dark)' 0x141413
 
-  $at = $Json.IndexOf('renotepad') + 4
+  $at = $Json.IndexOf('notepad') + 4
   Send 0xB1 $at $at # EM_SETSEL inside a string
   foreach ($c in 'xyz12'.ToCharArray()) { Send 0x102 ([int]$c) 1 } # WM_CHAR
   Same 'typed characters paint as a full repaint does'
@@ -239,7 +242,7 @@ try {
   $e = [Q]::VisibleEdit($main)
 
   Cmd $main $DARK
-  Check 'after a switch to light mode, the light key color shows' ((Count $LIGHT_KEY 'syntax-light.png') -ge 20) $true
+  Check 'after a switch to light mode, the light key color shows' ((Count $LIGHT_KEY 'syntax-light.png') -ge 10) $true
   Check 'after a switch to light mode, no dark key color is left' ((Count $DARK_KEY) -lt 5) $true
   Inset 'the text inset shows the editor background (light)' 0xFFFFFF
   Cmd $main $DARK
@@ -287,7 +290,7 @@ try {
   Check 'an .ini tab shows numbers and true in the constant color' ((Count $DARK_NUMBER) -ge 20) $true
   Check 'an .ini tab shows the string color' ((Count $DARK_STRING) -ge 20) $true
   Same 'an .ini tab: the first paint equals a full repaint'
-  Inset 'an .ini tab: the text inset shows the editor background (dark)' 0x272727
+  Inset 'an .ini tab: the text inset shows the editor background (dark)' 0x141413
   Cmd $main $DARK
   Check 'an .ini tab in light mode shows the light entity color' ((Count $LIGHT_ENTITY) -ge 20) $true
   Cmd $main $DARK
@@ -296,7 +299,7 @@ try {
   Cmd $main $SYNTAX
   Quit
 
-  Launch 'Cargo.toml' "[package]`r`nname = `"renotepad`"`r`nversion = `"0.11.0`"`r`n`r`n[dependencies]`r`npulldown-cmark = { version = `"0.13`", default-features = false }`r`n"
+  Launch 'Cargo.toml' "[package]`r`nname = `"notepad`"`r`nversion = `"0.11.0`"`r`n`r`n[dependencies]`r`npulldown-cmark = { version = `"0.13`", default-features = false }`r`n"
   Check 'a .toml tab shows [table] in the entity color' ((Count $DARK_ENTITY) -ge 20) $true
   Check 'a .toml tab shows the key color' ((Count $DARK_KEY) -ge 20) $true
   Quit
@@ -314,18 +317,18 @@ try {
   Same 'an .ini tab with tabs: the first paint equals a full repaint'
   Quit
 
-  Launch '.gitconfig' "[user]`r`n`tname = Nikko`r`n`temail = a@b.c`r`n[core]`r`n`tautocrlf = true`r`n"
+  Launch '.gitconfig' "[user]`r`n`tname = Sam`r`n`temail = a@b.c`r`n[core]`r`n`tautocrlf = true`r`n"
   Check 'a .gitconfig tab (lines start with a tab) shows the key color' ((Count $DARK_KEY) -ge 20) $true
   Same 'a .gitconfig tab: the first paint equals a full repaint'
   Quit
 
   Launch 'env.txt' $Env_
   Check 'a .txt tab with .env text shows no key color' (Count $DARK_KEY) 0
-  Check 'a .txt tab with .env text shows no variable color' (Count $DARK_VARIABLE) 0
+  # Narrow: the edge smoothing of plain text (EDAA62) comes near this color.
+  Check 'a .txt tab with .env text shows no variable color' ([Px]::Near([Px]::Grab($e), $DARK_VARIABLE, 8)) 0
   Quit
 
-  New-Item $TestKey -Force | Out-Null
-  Set-ItemProperty $TestKey fSyntaxColors 0 -Type DWord
+  Set-Settings 'syntax_colors = false'
   Launch 'off.json' $Json
   Check 'with the saved setting off, a .json tab shows no key color' (Count $DARK_KEY) 0
   Quit

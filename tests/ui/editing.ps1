@@ -6,7 +6,7 @@
 param([string]$Exe = (Join-Path $PSScriptRoot '..\..\target\debug\Notepad.exe'))
 . "$PSScriptRoot\lib.ps1"
 $script:failed = $false
-$Dir = Join-Path $env:TEMP 'renotepad-editing'
+$Dir = Join-Path $env:TEMP 'notepad-editing'
 New-Item -ItemType Directory -Force $Dir | Out-Null
 $File = Join-Path $Dir 'cfg.json'
 $Orig = "{`r`n  `"a`": 1,`r`n  `"b`": [2, 3]`r`n}"

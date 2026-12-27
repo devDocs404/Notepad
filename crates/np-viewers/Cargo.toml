@@ -1,0 +1,48 @@
+[package]
+name = "np-viewers"
+version = "0.1.0"
+edition = "2021"
+description = "Read-only views of documents: Markdown, tables, Word, ZIP, images, PDF."
+license = "MIT"
+publish = false
+
+[dependencies]
+np-core = { path = "../np-core" }
+suite-ui = { path = "../suite-ui" }
+suite-theme = { path = "../suite-theme" }
+calamine = "0.40"
+docx-lite = "0.2"
+# The same Markdown parser as np-core's.
+pulldown-cmark = { version = "0.13.6", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+# Pictures and PDF pages come from the system where it has them.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Data_Pdf",
+    "Foundation",
+    "Storage",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Pdf",
+    "Win32_UI_Shell",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes", "CFData", "CFDictionary"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider", "CGImage", "CGPDFDocument", "CGPDFPage"] }
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+
+[dev-dependencies]
+suite-tokens = { path = "../../vendor/suite-tokens" }

@@ -116,7 +116,6 @@ pub const FAILED: u32 = u32::MAX;
 
 fn target() -> windows::core::Result<IAutomaticDestinationList> {
     let id = std::env::var("NOTEPAD_PINS_TO")
-        .or_else(|_| std::env::var("RENOTEPAD_PINS_TO"))
         .unwrap_or_else(|_| APP_ID.to_string());
     open(&id)
 }
@@ -158,7 +157,6 @@ pub fn import_notepad_pins() -> windows::core::Result<Tally> {
 /// app's first. Test hook: NOTEPAD_PINS_FROM replaces the source IDs.
 fn notepad_items(kind: i32) -> Vec<String> {
     let from = std::env::var("NOTEPAD_PINS_FROM")
-        .or_else(|_| std::env::var("RENOTEPAD_PINS_FROM"))
         .ok();
     let sources: Vec<&str> = match &from {
         Some(f) => f.split(';').collect(),

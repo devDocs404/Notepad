@@ -1,0 +1,17 @@
+[package]
+name = "np-editor"
+version = "0.1.0"
+edition = "2021"
+description = "The text editor widget: typing, selection, wrapping, scrolling, find, clipboard, input methods and screen readers. Opens no window and no file."
+license = "MIT"
+publish = false
+
+[dependencies]
+np-core = { path = "../np-core" }
+# Find with patterns. The full `regex` crate would add about 1 MB to the app.
+regex-lite = "0.1.9"
+# Hashes the text of each row on screen. Already in the app through cosmic-text.
+rustc-hash = "2"
+suite-theme = { path = "../suite-theme" }
+suite-ui = { path = "../suite-ui" }
+unicode-segmentation = "1.13"

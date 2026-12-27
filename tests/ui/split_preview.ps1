@@ -15,7 +15,7 @@ public static IntPtr Preview(IntPtr main) {
 }
 '@
 
-$Dir = Join-Path $env:TEMP ("renotepad-split-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$Dir = Join-Path $env:TEMP ("notepad-split-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force $Dir | Out-Null
 $Md = Join-Path $Dir 'live.md'
 [IO.File]::WriteAllText($Md, "# Initial Title`r`n`r`nHello world.`r`n")

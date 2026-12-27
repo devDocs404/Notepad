@@ -521,14 +521,13 @@ unsafe fn paint(hwnd: HWND, st: &State) {
 
     let dpi = GetDpiForWindow(hwnd).max(96);
     let s = |v: i32| muldiv(v, dpi as i32, 96);
-    let dark = theme::is_dark();
     let p = theme::palette();
 
     let mem = CreateCompatibleDC(dc);
     let bmp = CreateCompatibleBitmap(dc, w, h);
     let old_bmp = SelectObject(mem, bmp);
 
-    let bg = if dark { theme::EDIT_BG } else { theme::rgb(248, 248, 248) };
+    let bg = p.edit_bg;
     theme::fill(mem, &rc, bg);
 
     if !st.bitmap.is_null() && st.img_w > 0 && st.img_h > 0 {
@@ -548,8 +547,8 @@ unsafe fn paint(hwnd: HWND, st: &State) {
         };
         if vis.right > vis.left && vis.bottom > vis.top {
             let tile = s(8).max(4);
-            let c1 = if dark { theme::rgb(48, 48, 48) } else { theme::rgb(230, 230, 230) };
-            let c2 = if dark { theme::rgb(36, 36, 36) } else { theme::rgb(255, 255, 255) };
+            let c1 = p.pressed;
+            let c2 = p.surface;
             theme::fill(mem, &vis, c1);
             let mut y = vis.top - ((vis.top - dst.top).rem_euclid(tile));
             while y < vis.bottom {

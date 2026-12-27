@@ -38,7 +38,6 @@ pub const BUILTIN_EXTS: &[(&str, &str)] = &[
 /// Optional HKCU prefix override for isolated tests (e.g. "Software\Notepad.Test\Assoc").
 fn root_prefix() -> String {
     std::env::var("NOTEPAD_ASSOC_ROOT")
-        .or_else(|_| std::env::var("RENOTEPAD_ASSOC_ROOT"))
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Software".to_string())
@@ -150,7 +149,7 @@ pub fn is_default_for(ext: &str) -> bool {
 }
 
 pub fn is_default_txt() -> bool {
-    if let Ok(v) = std::env::var("NOTEPAD_FORCE_DEFAULT").or_else(|_| std::env::var("RENOTEPAD_FORCE_DEFAULT")) {
+    if let Ok(v) = std::env::var("NOTEPAD_FORCE_DEFAULT") {
         return v == "1";
     }
     is_default_for("txt")
@@ -336,11 +335,12 @@ unsafe extern "system" fn dlg_proc(dlg: HWND, msg: u32, wparam: WPARAM, lparam: 
 
             let lv = GetDlgItem(dlg, IDC_LIST as i32);
             SendMessageW(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as LPARAM);
-            if theme::is_dark() {
+            if !theme::system_colors() {
+                let p = theme::palette();
                 theme::apply_control(lv, "DarkMode_Explorer");
-                SendMessageW(lv, LVM_SETBKCOLOR, 0, theme::EDIT_BG as LPARAM);
-                SendMessageW(lv, LVM_SETTEXTBKCOLOR, 0, theme::EDIT_BG as LPARAM);
-                SendMessageW(lv, LVM_SETTEXTCOLOR, 0, theme::EDIT_FG as LPARAM);
+                SendMessageW(lv, LVM_SETBKCOLOR, 0, p.edit_bg as LPARAM);
+                SendMessageW(lv, LVM_SETTEXTBKCOLOR, 0, p.edit_bg as LPARAM);
+                SendMessageW(lv, LVM_SETTEXTCOLOR, 0, p.edit_text as LPARAM);
             }
             let cols = [("Extension", 88), ("Description", 172), ("Status", 88)];
             for (idx, (title, width)) in cols.iter().enumerate() {

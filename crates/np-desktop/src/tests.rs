@@ -1,0 +1,393 @@
+//! The whole app without a window, the same on every system. These are the
+//! checks of `tests/ui/` for the new interface.
+
+use crate::app::{App, Host, WindowAct};
+use crate::commands::Command;
+use crate::files::{Body, Show};
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
+use suite_theme::Theme;
+use suite_ui::accesskit::Role;
+use suite_ui::{Fonts, Harness, Input, Key, Mods, Ui};
+
+static SANS: &[u8] = include_bytes!("../../../vendor/suite-tokens/fonts/Geist.ttf");
+static MONO: &[u8] = include_bytes!("../../../vendor/suite-tokens/fonts/GeistMono.ttf");
+
+/// What the app asked the system for, and what the test answers.
+#[derive(Default)]
+struct Log {
+    acts: Vec<WindowAct>,
+    open: Vec<PathBuf>,
+    save: Option<PathBuf>,
+    said: Vec<String>,
+}
+
+struct Fake(Rc<RefCell<Log>>);
+
+impl Host for Fake {
+    fn window(&mut self, act: WindowAct) {
+        self.0.borrow_mut().acts.push(act);
+    }
+    fn open_files(&mut self, _: Option<&Path>) -> Vec<PathBuf> {
+        std::mem::take(&mut self.0.borrow_mut().open)
+    }
+    fn save_file(&mut self, _: Option<&Path>, _: &str) -> Option<PathBuf> {
+        self.0.borrow_mut().save.take()
+    }
+    fn pick_folder(&mut self, _: Option<&Path>) -> Option<PathBuf> {
+        self.0.borrow_mut().open.pop()
+    }
+    fn external(&mut self, target: &str) -> Result<(), String> {
+        self.0.borrow_mut().said.push(target.into());
+        Ok(())
+    }
+    fn reveal(&mut self, _: &Path) -> Result<(), String> {
+        Ok(())
+    }
+    fn trash(&mut self, path: &Path) -> Result<(), String> {
+        std::fs::remove_file(path).map_err(|e| e.to_string())
+    }
+    fn print(&mut self, title: &str, text: &str, _: &str, _: f32, _: bool) -> Result<bool, String> {
+        self.0.borrow_mut().said.push(format!("print {title}: {text}"));
+        Ok(true)
+    }
+    fn time_date(&mut self) -> String {
+        "12:00 1/2/2026".into()
+    }
+    fn latest(&mut self) -> Option<Receiver<Result<(String, String), String>>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(("v99.0.0".into(), "https://example.com/new".into()))).unwrap();
+        Some(rx)
+    }
+}
+
+struct Test {
+    h: Harness<App>,
+    log: Rc<RefCell<Log>>,
+    dir: PathBuf,
+}
+
+impl Drop for Test {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn frame(app: &mut App, ui: &mut Ui) {
+    app.frame(ui);
+}
+
+fn start(dir: &Path, log: &Rc<RefCell<Log>>) -> Harness<App> {
+    let fonts = Fonts::new(&[SANS, MONO], "Geist", "Geist Mono");
+    let mut app = App::new(dir.join("config"), Some(dir.join("session")), fonts.clone(), true, Box::new(Fake(log.clone())));
+    app.settings.suite_theme = false;
+    app.refresh_theme();
+    let theme: Theme = (*app.theme).clone();
+    Harness::new(app, fonts, theme, (1000, 700), frame)
+}
+
+impl Test {
+    fn new(name: &str) -> Test {
+        let dir = std::env::temp_dir().join(format!("np-next-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        let log = Rc::new(RefCell::new(Log::default()));
+        Test { h: start(&dir, &log), log, dir }
+    }
+
+    fn file(&self, name: &str, bytes: impl AsRef<[u8]>) -> PathBuf {
+        let p = self.dir.join("work").join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    /// Through the Open dialog, as a user does.
+    fn open(&mut self, p: &Path) {
+        self.log.borrow_mut().open = vec![p.into()];
+        self.h.main_key('o');
+    }
+
+    fn text(&self) -> String {
+        String::from_utf16_lossy(&self.h.app.tab().text().expect("a text tab").editor.text())
+    }
+
+    /// Runs a command from the palette.
+    fn command(&mut self, c: Command) {
+        self.keys("Mod+Shift+P");
+        self.h.type_text(&format!(">{}", c.label()));
+        self.h.key(Key::Enter, Mods::default());
+    }
+
+    fn keys(&mut self, k: &str) {
+        let s = crate::commands::Shortcut::parse(k).unwrap();
+        self.h.key(s.key, s.mods);
+    }
+
+    fn restart(&mut self) {
+        self.h.app.close_window();
+        assert_eq!(self.log.borrow_mut().acts.pop(), Some(WindowAct::Close));
+        self.h = start(&self.dir, &self.log);
+    }
+}
+
+#[test]
+fn type_save_and_open_again() {
+    let mut t = Test::new("save");
+    t.h.type_text("hello");
+    assert_eq!(t.text(), "hello");
+    assert!(t.h.app.title().starts_with("*Untitled"));
+    let p = t.dir.join("work").join("a.txt");
+    t.log.borrow_mut().save = Some(p.clone());
+    t.keys("Mod+S");
+    assert_eq!(std::fs::read(&p).unwrap(), b"hello");
+    assert_eq!(t.h.app.title(), "a.txt - Notepad");
+    // The untouched tab is used up; an open file is not opened twice.
+    let b = t.file("b.txt", "\u{feff}x\r\ny");
+    t.open(&b);
+    t.open(&p);
+    t.open(&b);
+    assert_eq!(t.h.labels(Role::Tab), ["a.txt", "b.txt"]);
+    t.h.type_text("z");
+    t.keys("Mod+S");
+    assert_eq!(std::fs::read(&b).unwrap(), "\u{feff}zx\r\ny".as_bytes(), "encoding and line ends stay");
+    assert!(!b.with_extension(format!("txt.{}.tmp", std::process::id())).exists());
+}
+
+#[test]
+fn unsaved_text_comes_back_and_a_closed_tab_asks() {
+    let mut t = Test::new("session");
+    t.h.type_text("draft");
+    let p = t.file("a.md", "# Title\n\ntext\n");
+    t.open(&p);
+    t.keys("Mod+Alt+M");
+    t.restart();
+    assert_eq!(t.h.labels(Role::Tab), ["Untitled", "a.md"]);
+    assert!(t.h.app.tab().text().is_some_and(|d| d.show == Show::Split), "the split preview is back");
+    t.h.click("Untitled");
+    assert_eq!(t.text(), "draft");
+    t.keys("Mod+W");
+    assert!(t.h.has("Do you want to save changes to Untitled?"));
+    t.h.click("Cancel");
+    assert_eq!(t.h.app.tabs.len(), 2);
+    t.keys("Mod+W");
+    t.h.click("Don't save");
+    assert_eq!(t.h.labels(Role::Tab), ["a.md"]);
+    t.restart();
+    assert_eq!(t.h.labels(Role::Tab), ["a.md"], "what was thrown away stays away");
+}
+
+#[test]
+fn without_a_session_closing_asks_for_each_tab() {
+    let mut t = Test::new("nosession");
+    t.h.app.session = None;
+    t.h.type_text("one");
+    t.keys("Mod+N");
+    t.h.type_text("two");
+    t.h.app.close_window();
+    t.h.idle();
+    t.h.click("Don't save");
+    assert!(t.log.borrow().acts.is_empty());
+    let p = t.dir.join("work").join("two.txt");
+    t.log.borrow_mut().save = Some(p.clone());
+    t.h.click("Save");
+    assert_eq!(std::fs::read(&p).unwrap(), b"two");
+    assert_eq!(t.log.borrow().acts, [WindowAct::Close]);
+}
+
+#[test]
+fn find_replace_and_go_to_line() {
+    let mut t = Test::new("find");
+    let p = t.file("a.txt", "one two\none three\nOne");
+    t.open(&p);
+    t.keys("Mod+F");
+    t.h.type_text("one");
+    assert!(t.h.has("3 results"));
+    t.h.click("Match case");
+    assert!(t.h.has("2 results"));
+    t.h.key(Key::Enter, Mods::default());
+    t.keys("Mod+H");
+    t.h.click("Replace with");
+    t.h.type_text("1");
+    t.h.click("Replace all");
+    assert_eq!(t.text(), "1 two\n1 three\nOne");
+    t.h.key(Key::Escape, Mods::default());
+    assert!(!t.h.has("Find next") && !t.h.app.find.open);
+    t.keys("Mod+Z");
+    assert_eq!(t.text(), "one two\none three\nOne", "one step back, and the text has the keyboard again");
+    t.keys("Mod+G");
+    t.h.type_text("99");
+    t.h.key(Key::Enter, Mods::default());
+    assert!(t.h.has("The line number is beyond the total number of lines."));
+    t.h.main_key('a');
+    t.h.type_text("3");
+    t.h.key(Key::Enter, Mods::default());
+    assert_eq!(t.h.app.tab().text().unwrap().editor.position(), (3, 1));
+}
+
+#[test]
+fn menus_palette_and_changed_keys_run_commands() {
+    let mut t = Test::new("commands");
+    t.h.click("Menu");
+    t.h.click("View");
+    t.h.click("Word wrap");
+    assert!(t.h.app.settings.wrap);
+    assert!(std::fs::read_to_string(t.dir.join("config/settings.toml")).unwrap().contains("word_wrap = true"));
+    t.command(Command::MenuBar);
+    t.h.click("Edit");
+    assert!(t.h.has("Time and date"));
+    t.h.key(Key::Right, Mods::default());
+    assert!(t.h.has("Folder pane") && !t.h.has("Time and date"), "Right opens the menu beside it");
+    t.h.key(Key::Escape, Mods::default());
+    t.keys("Mod+,");
+    t.h.click("Search settings");
+    t.h.type_text("time and");
+    t.h.click("F5");
+    t.keys("Ctrl+Alt+T");
+    t.keys("Mod+N");
+    t.keys("Ctrl+Alt+T");
+    assert_eq!(t.text(), "12:00 1/2/2026");
+}
+
+#[test]
+fn a_theme_choice_changes_the_colors() {
+    let mut t = Test::new("theme");
+    let before = t.h.app.theme.colors.bg;
+    t.command(Command::DarkMode);
+    assert_ne!(t.h.app.theme.colors.bg, before);
+    t.command(Command::NewTheme);
+    assert_eq!(t.h.app.tab().title(), "my-theme.toml");
+    let text = t.text().replace(&format!("#{:06X}", t.h.app.theme.colors.accent), "#ff0088");
+    t.h.main_key('a');
+    t.h.clip.0 = Some(text);
+    t.h.main_key('v');
+    t.keys("Mod+S");
+    assert_eq!(t.h.app.theme.colors.accent, 0xff0088, "saving the file changes the app at once");
+}
+
+#[test]
+fn files_that_are_not_text_ask_first_or_show_in_a_viewer() {
+    let mut t = Test::new("kinds");
+    let p = t.file("x.bin", b"\0\x01abc\0\0\0\0\0\0\0\0\0\0\0\0");
+    t.open(&p);
+    assert!(t.h.has("This is not a text file"));
+    t.h.click("View hex");
+    assert!(t.text().starts_with("00000000  00 01 61 62"));
+    t.h.type_text("q");
+    assert!(t.text().starts_with("00000000"), "read only");
+    let p = t.file("t.csv", "name,age\nAnn,3\n");
+    t.open(&p);
+    assert!(matches!(t.h.app.tab().body, Body::View(_)));
+    t.keys("Mod+Shift+M");
+    assert_eq!(t.text(), "name,age\nAnn,3\n");
+    let p = t.file("m.json", "{\"a\":[1,2]}");
+    t.open(&p);
+    assert!(t.text().lines().count() > 3 && !t.h.app.tab().modified(), "minified JSON opens formatted");
+    let p = t.file("l.txt", ".LOG\n");
+    t.open(&p);
+    assert_eq!(t.text(), ".LOG\n\n12:00 1/2/2026\n");
+}
+
+#[test]
+fn a_change_by_another_program_is_noticed() {
+    let mut t = Test::new("change");
+    let p = t.file("a.txt", "one");
+    t.open(&p);
+    std::fs::write(&p, "one two").unwrap();
+    t.h.app.focused();
+    t.h.idle();
+    assert_eq!(t.text(), "one two");
+    t.h.type_text("mine ");
+    std::fs::write(&p, "theirs, longer").unwrap();
+    t.h.app.focused();
+    t.h.idle();
+    t.h.click("Keep mine");
+    assert_eq!(t.text(), "mine one two");
+    // Following the end of a log.
+    let p = t.file("log.txt", "a\n");
+    t.open(&p);
+    t.command(Command::FollowTail);
+    std::fs::write(&p, "a\nb\n").unwrap();
+    t.h.now += Duration::from_secs(1);
+    t.h.idle();
+    assert_eq!(t.text(), "a\nb\n");
+}
+
+#[test]
+fn the_folder_pane_opens_makes_and_renames_files() {
+    let mut t = Test::new("folder");
+    std::fs::create_dir(t.dir.join("work/sub")).unwrap();
+    t.file("sub/deep.txt", "deep");
+    let p = t.file("a.txt", "a");
+    t.open(&p);
+    assert_eq!(t.h.labels(Role::ListBoxOption), ["sub", "a.txt"]);
+    t.h.click("sub");
+    t.h.click("deep.txt");
+    assert_eq!(t.text(), "deep");
+    let node = t.h.out.tree.iter().find(|n| n.1.label() == Some("deep.txt") && n.1.role() == Role::ListBoxOption).unwrap();
+    let row = (100.0, node.1.bounds().unwrap().y0 as f32 + 14.0);
+    t.h.send(Input { mouse: row, right: true, ..Input::default() });
+    t.h.click("Rename...");
+    t.h.main_key('a');
+    t.h.type_text("new.txt");
+    t.h.key(Key::Enter, Mods::default());
+    assert!(t.dir.join("work/sub/new.txt").exists());
+    assert_eq!(t.h.app.tab().title(), "new.txt", "the open tab follows");
+    // The palette finds files of the folder.
+    t.keys("Mod+Shift+P");
+    for _ in 0..500 {
+        t.h.idle();
+        if t.h.out.wake.is_none_or(|w| w > t.h.now + Duration::from_millis(100)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    t.h.type_text("a.txt");
+    t.h.key(Key::Enter, Mods::default());
+    assert_eq!(t.h.app.tab().title(), "a.txt");
+}
+
+#[test]
+fn an_update_shows_in_the_status_bar() {
+    let mut t = Test::new("update");
+    t.h.app.start_update_check();
+    t.h.idle();
+    t.h.click("Update");
+    assert_eq!(t.log.borrow().said, ["https://example.com/new"]);
+}
+
+#[test]
+fn layout_choices_move_and_hide_the_parts() {
+    let mut t = Test::new("layout");
+    let file = t.file("a.txt", "one");
+    t.open(&file);
+    let pane = |t: &Test| t.h.out.tree.iter().find(|n| n.1.label() == Some("Folder pane")).and_then(|n| n.1.bounds()).map(|b| b.x0);
+    assert_eq!(pane(&t), Some(0.0));
+    t.h.app.change(|s| {
+        s.pane_side = "right".into();
+        s.tabs = "never".into();
+        s.density = "compact".into();
+    });
+    t.h.idle();
+    assert!(pane(&t).unwrap() > 300.0);
+    assert!(!t.h.has("New tab"));
+    let row = t.h.out.tree.iter().find(|n| n.1.role() == Role::ListBoxOption).unwrap().1.bounds().unwrap();
+    assert_eq!(row.height(), 24.0);
+    t.keys("F11");
+    assert!(pane(&t).is_none() && !t.h.has("Status bar") && t.h.has("Close window"));
+    t.h.type_text("x");
+    t.keys("F11");
+    assert!(pane(&t).is_some() && t.h.app.tab().modified(), "typing goes on in focus mode");
+}
+
+#[test]
+fn the_wheel_zooms_with_the_main_key() {
+    let mut t = Test::new("wheel");
+    let mods = if cfg!(target_os = "macos") { Mods { logo: true, ..Mods::default() } } else { Mods { ctrl: true, ..Mods::default() } };
+    for (notches, zoom) in [(-1.0, 110), (-0.5, 110), (-0.5, 120), (2.0, 100)] {
+        t.h.send(Input { mods, wheel: (0.0, notches * 54.0), mouse: (600.0, 300.0), ..Input::default() });
+        assert_eq!(t.h.app.tab().zoom, zoom);
+    }
+}

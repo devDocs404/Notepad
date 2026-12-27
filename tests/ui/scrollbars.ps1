@@ -16,8 +16,7 @@ try {
 
 # These lengths both crashed 0.4.0 at 1084 px wide (at heights 421 and 565).
 foreach ($len in 1500, 2500) {
-  New-Item $Key -Force | Out-Null
-  Set-ItemProperty $Key fWrap 1 -Type DWord
+  Set-Settings 'word_wrap = true'
   $p = Start-Process $Exe -WindowStyle Hidden -PassThru
   $main = Wait-Top $p.Id 'Notepad' ([NullString]::Value); Start-Sleep -Milliseconds 400
   Show-Ghost $main 1084 936

@@ -1,0 +1,25 @@
+[package]
+name = "np-desktop"
+version = "0.17.0"
+edition = "2021"
+description = "Notepad for Windows, macOS and Linux: the new interface."
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "notepad-next"
+path = "src/main.rs"
+
+[dependencies]
+np-core = { path = "../np-core" }
+np-editor = { path = "../np-editor" }
+np-viewers = { path = "../np-viewers" }
+suite-platform = { path = "../suite-platform" }
+suite-theme = { path = "../suite-theme" }
+suite-ui = { path = "../suite-ui" }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
+softbuffer = "0.4.8"
+accesskit_winit = "0.32.2"
+
+[build-dependencies]
+embed-resource = "3"

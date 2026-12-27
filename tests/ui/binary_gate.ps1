@@ -1,5 +1,5 @@
 # Binary & non-text file gate (VS Code style, non-blocking):
-# .xlsx / .exe / extensionless binary show NotepadGate; View hex opens
+# A data file / .exe / extensionless binary show NotepadGate; View hex opens
 # instant read-only hex; Open as text opens read-only text; UTF-16 LE text
 # opens directly in the editor without triggering the binary gate.
 param([string]$Exe = (Join-Path $PSScriptRoot "..\..\target\debug\Notepad.exe"))
@@ -22,21 +22,21 @@ public static bool IsReadOnly(IntPtr edit) {
   return (GetWindowLongPtrW(edit, -16).ToInt64() & 0x0800) != 0;
 }
 '@
-$Dir = Join-Path $env:TEMP ("renotepad-bingate-" + [guid]::NewGuid().ToString("N").Substring(0,8))
+$Dir = Join-Path $env:TEMP ("notepad-bingate-" + [guid]::NewGuid().ToString("N").Substring(0,8))
 New-Item -ItemType Directory -Force $Dir | Out-Null
-$Xlsx = Join-Path $Dir "budget.xlsx"
-[IO.File]::WriteAllBytes($Xlsx, [byte[]]@(0x50,0x4B,0x03,0x04,0x14,0x00,0x06,0x00,0x08,0x00,0x00,0x00,0x21,0x00,0x41,0x42))
+$Data = Join-Path $Dir "budget.dat"
+[IO.File]::WriteAllBytes($Data, [byte[]]@(0x50,0x4B,0x03,0x04,0x14,0x00,0x06,0x00,0x08,0x00,0x00,0x00,0x21,0x00,0x41,0x42))
 $ExeSample = Join-Path $Dir "tool.exe"
 [IO.File]::WriteAllBytes($ExeSample, [byte[]]@(0x4D,0x5A,0x90,0x00,0x03,0x00,0x00,0x00,0x04,0x00,0x00,0x00,0xFF,0xFF,0x00,0x00))
 $Utf16 = Join-Path $Dir "settings.reg"
 [IO.File]::WriteAllText($Utf16, "Windows Registry Editor Version 5.00`r`n", [Text.Encoding]::Unicode)
 $script:failed = $false
 try {
-  # 1. .xlsx shows binary gate; WM_GATE_HEX loads read-only hex dump
-  $p = Start-Process $Exe -ArgumentList "`"$Xlsx`"" -WindowStyle Hidden -PassThru
+  # 1. A data file shows binary gate; WM_GATE_HEX loads read-only hex dump
+  $p = Start-Process $Exe -ArgumentList "`"$Data`"" -WindowStyle Hidden -PassThru
   $main = Wait-Top $p.Id "Notepad" ([NullString]::Value); Start-Sleep -Milliseconds 500
   $gate = [Z.BG]::VisibleClass($main, "NotepadGate")
-  Check "opening .xlsx shows NotepadGate" ($gate -ne [IntPtr]::Zero) $true
+  Check "opening a data file shows NotepadGate" ($gate -ne [IntPtr]::Zero) $true
   Check "editor is hidden behind binary gate" ([Q]::VisibleEdit($main)) ([IntPtr]::Zero)
   [Q]::PostMessageW($main, 0x800B, $gate, [IntPtr]::Zero) | Out-Null; Start-Sleep -Milliseconds 400 # WM_GATE_HEX
   Check "View hex dismisses gate" ([Z.BG]::VisibleClass($main, "NotepadGate")) ([IntPtr]::Zero)

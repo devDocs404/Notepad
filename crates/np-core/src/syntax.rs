@@ -1828,7 +1828,7 @@ mod tests {
         for (p, k) in [
             ("ci.yml", Kind::Yaml),
             ("config.yaml", Kind::Yaml),
-            ("RENotepad.manifest", Kind::Xml),
+            ("Notepad.manifest", Kind::Xml),
             ("App.csproj", Kind::Xml),
             ("icon.svg", Kind::Xml),
             ("web.config", Kind::Xml),
@@ -1840,7 +1840,7 @@ mod tests {
 
     #[test]
     fn yaml_colors_keys_values_and_comments() {
-        let src = "---\nname: \"RENotepad\"\nport: 8080 # default\nenabled: true\nurl: https://example.com\n- item_key: &anc value\n";
+        let src = "---\nname: \"Notepad\"\nport: 8080 # default\nenabled: true\nurl: https://example.com\n- item_key: &anc value\n";
         let t = w(src);
         let sp = spans(Kind::Yaml, &t, 0, t.len());
         let find_role = |needle: &str| {
@@ -1849,7 +1849,7 @@ mod tests {
         };
         assert_eq!(find_role("---"), Some(KEYWORD));
         assert_eq!(find_role("name"), Some(KEY));
-        assert_eq!(find_role("\"RENotepad\""), Some(STRING));
+        assert_eq!(find_role("\"Notepad\""), Some(STRING));
         assert_eq!(find_role("8080"), Some(CONSTANT));
         assert_eq!(find_role("# default"), Some(COMMENT));
         assert_eq!(find_role("true"), Some(CONSTANT));

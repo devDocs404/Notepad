@@ -1,46 +1,45 @@
 //! Dark and light mode for a plain Win32 app. The window chrome (tab strip,
-//! menu bar, status bar) is painted by hand from `palette()`. The rest is the
+//! menu bar, status bar) is painted by hand from `palette()`,
+//! which holds the active theme (crates/suite-theme) as COLORREFs. No other file
+//! names a fixed color. The rest is the
 //! usual set of pieces: uxtheme's (undocumented, ordinal-only) app-mode calls
 //! for popup menus and scrollbars, and WM_CTLCOLOR* for the edit and dialogs.
 
 use crate::{muldiv, wide};
-use std::sync::atomic::{AtomicBool, Ordering};
-use suite_tokens::{App as SuiteApp, Mode as SuiteMode, palette as suite_palette, to_colorref};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use suite_theme::{App as SuiteApp, Mode, Syntax, Theme};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    AddFontMemResourceEx, CreateDIBSection, CreateFontIndirectW, CreateSolidBrush,
-    EnumFontFamiliesExW, FillRect, GetDC, GetStockObject, ReleaseDC, SetBkColor, SetDCBrushColor,
-    SetPixelV, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DC_BRUSH,
+    AddFontMemResourceEx, CreateDIBSection, CreateFontIndirectW, CreateSolidBrush, DeleteObject,
+    EnumFontFamiliesExW, FillRect, GetDC, GetStockObject, GetSysColor, ReleaseDC, SetBkColor, SetDCBrushColor,
+    SetPixelV, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, COLOR_WINDOW, COLOR_WINDOWTEXT, DC_BRUSH,
     DEFAULT_CHARSET, DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC, HFONT, LOGFONTW, TEXTMETRICW,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows_sys::Win32::UI::Controls::SetWindowTheme;
 use windows_sys::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetClassNameW, GetWindowLongW, GWL_STYLE};
 
-pub const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-    r as u32 | (g as u32) << 8 | (b as u32) << 16
+/// `0x00RRGGBB` (themes) to `0x00BBGGRR` (Win32).
+const fn colorref(rgb: u32) -> COLORREF {
+    (rgb & 0xFF) << 16 | (rgb & 0xFF00) | (rgb >> 16) & 0xFF
 }
 
-const DARK_S: suite_tokens::Palette = suite_palette(SuiteApp::Notepad, SuiteMode::Dark);
-const LIGHT_S: suite_tokens::Palette = suite_palette(SuiteApp::Notepad, SuiteMode::Light);
+/// Behind an RTF document that brings its own colors: they expect white paper.
+pub const PAPER: COLORREF = 0xFFFFFF;
 
-// Dialog colors (dark mode only; light dialogs are stock Windows).
-pub const EDIT_BG: COLORREF = to_colorref(DARK_S.bg);
-pub const EDIT_FG: COLORREF = to_colorref(DARK_S.text);
-pub const CHROME_BG: COLORREF = to_colorref(DARK_S.surface);
-pub const CHROME_FG: COLORREF = to_colorref(DARK_S.text);
-pub const CONTROL_BG: COLORREF = to_colorref(DARK_S.surface_2);
-
-/// Window chrome colors, sampled from Windows 11 Notepad.
+/// The active theme as COLORREFs, by where the app uses each color.
+#[derive(Clone, Copy)]
 pub struct Palette {
     /// Tab strip / title bar.
     pub strip: COLORREF,
-    /// Active tab, menu bar and status bar.
+    /// Active tab, menu bar, status bar, dialogs and cards.
     pub surface: COLORREF,
+    /// Inputs, buttons, code blocks and table headers.
+    pub control: COLORREF,
     /// Seams between the bars and the editor.
     pub line: COLORREF,
-    /// Status bar separators and the lines between inactive tabs.
+    /// Status bar separators, the lines between inactive tabs, control borders.
     pub separator: COLORREF,
     pub text: COLORREF,
     pub text_secondary: COLORREF,
@@ -54,77 +53,174 @@ pub struct Palette {
     pub close_hover: COLORREF,
     pub close_pressed: COLORREF,
     pub close_text: COLORREF,
-    /// Subtle accent color for update notification dots.
+    /// The accent for thin marks and text: readable on every background.
     pub accent: COLORREF,
+    /// The accent as a filled area, and the text on it.
+    pub accent_fill: COLORREF,
+    pub on_accent: COLORREF,
+    /// Behind the selected row of a list or table.
+    pub selection: COLORREF,
+    pub ok: COLORREF,
+    pub warn: COLORREF,
+    pub error: COLORREF,
+    /// The editor, previews and viewers.
+    pub edit_bg: COLORREF,
+    pub edit_text: COLORREF,
+    pub syntax: Syntax,
+    /// Corner radius of tabs and cards at 96 DPI. Buttons use half of it.
+    pub radius: i32,
 }
 
-const DARK_PALETTE: Palette = Palette {
-    strip: to_colorref(DARK_S.bg),
-    surface: to_colorref(DARK_S.surface),
-    line: to_colorref(DARK_S.border),
-    separator: to_colorref(DARK_S.border_strong),
-    text: to_colorref(DARK_S.text),
-    text_secondary: to_colorref(DARK_S.text_2),
-    text_inactive: to_colorref(DARK_S.text_3),
-    hover: to_colorref(DARK_S.surface_2),
-    pressed: to_colorref(DARK_S.surface_3),
-    tab_hover: to_colorref(DARK_S.surface_2),
-    caption_hover: to_colorref(DARK_S.surface_2),
-    caption_pressed: to_colorref(DARK_S.surface_3),
-    close_hover: to_colorref(DARK_S.error),
-    close_pressed: to_colorref(DARK_S.error),
-    close_text: rgb(255, 255, 255),
-    accent: to_colorref(DARK_S.accent),
-};
+impl Palette {
+    fn new(t: &Theme) -> Palette {
+        let c = &t.colors;
+        let s = &t.syntax;
+        let r = colorref;
+        Palette {
+            strip: r(c.bg),
+            surface: r(c.surface),
+            control: r(c.surface_2),
+            line: r(c.border),
+            separator: r(c.border_strong),
+            text: r(c.text),
+            text_secondary: r(c.text_2),
+            text_inactive: r(c.text_3),
+            hover: r(c.surface_2),
+            pressed: r(c.surface_3),
+            tab_hover: r(c.surface_2),
+            caption_hover: r(c.surface_2),
+            caption_pressed: r(c.surface_3),
+            close_hover: r(c.error),
+            close_pressed: r(c.error),
+            close_text: r(suite_theme::ink_on(c.error)),
+            accent: r(c.accent_text),
+            accent_fill: r(c.accent),
+            on_accent: r(c.on_accent),
+            selection: r(c.selection),
+            ok: r(c.ok),
+            warn: r(c.warn),
+            error: r(c.error),
+            edit_bg: r(c.editor_bg),
+            edit_text: r(c.editor_text),
+            syntax: Syntax {
+                comment: r(s.comment),
+                keyword: r(s.keyword),
+                string: r(s.string),
+                constant: r(s.constant),
+                entity: r(s.entity),
+                variable: r(s.variable),
+                tag: r(s.tag),
+                inserted: r(s.inserted),
+                deleted: r(s.deleted),
+            },
+            radius: t.radius,
+        }
+    }
+}
 
-const LIGHT_PALETTE: Palette = Palette {
-    strip: to_colorref(LIGHT_S.bg),
-    surface: to_colorref(LIGHT_S.surface),
-    line: to_colorref(LIGHT_S.border),
-    separator: to_colorref(LIGHT_S.border_strong),
-    text: to_colorref(LIGHT_S.text),
-    text_secondary: to_colorref(LIGHT_S.text_2),
-    text_inactive: to_colorref(LIGHT_S.text_3),
-    hover: to_colorref(LIGHT_S.surface_2),
-    pressed: to_colorref(LIGHT_S.surface_3),
-    tab_hover: to_colorref(LIGHT_S.surface_2),
-    caption_hover: to_colorref(LIGHT_S.surface_2),
-    caption_pressed: to_colorref(LIGHT_S.surface_3),
-    close_hover: to_colorref(LIGHT_S.error),
-    close_pressed: to_colorref(LIGHT_S.error),
-    close_text: rgb(255, 255, 255),
-    accent: to_colorref(LIGHT_S.accent_text),
-};
+/// The active theme and what is made from it.
+struct Active {
+    theme: Theme,
+    palette: Palette,
+    /// Windows high contrast is on: the editor and dialogs keep the system's colors.
+    high_contrast: bool,
+    // HBRUSHes, kept as numbers so the struct can live in a static.
+    edit_brush: isize,
+    chrome_brush: isize,
+    control_brush: isize,
+}
 
-static DARK: AtomicBool = AtomicBool::new(true);
+static ACTIVE: AtomicPtr<Active> = AtomicPtr::new(std::ptr::null_mut());
+
+fn make_active(theme: Theme) -> Box<Active> {
+    let palette = Palette::new(&theme);
+    let brush = |c| unsafe { CreateSolidBrush(c) as isize };
+    Box::new(Active {
+        high_contrast: high_contrast(),
+        edit_brush: brush(palette.edit_bg),
+        chrome_brush: brush(palette.surface),
+        control_brush: brush(palette.control),
+        palette,
+        theme,
+    })
+}
+
+fn active() -> &'static Active {
+    let p = ACTIVE.load(Ordering::Acquire);
+    if !p.is_null() {
+        // SAFETY: a published Active is never freed.
+        return unsafe { &*p };
+    }
+    // Nothing set yet (unit tests): the built-in dark theme.
+    let new = Box::into_raw(make_active(Theme::builtin(SuiteApp::Notepad, Mode::Dark)));
+    match ACTIVE.compare_exchange(std::ptr::null_mut(), new, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => unsafe { &*new },
+        Err(first) => unsafe { &*first },
+    }
+}
+
+/// Make `theme` the active one. False when it already is, and nothing changed.
+/// The caller repaints the windows.
+pub fn set_theme(theme: Theme) -> bool {
+    let old = ACTIVE.load(Ordering::Acquire);
+    if !old.is_null() {
+        let old = unsafe { &*old };
+        if old.theme == theme && old.high_contrast == high_contrast() {
+            return false;
+        }
+    }
+    let dark = theme.mode == Mode::Dark;
+    // shortcut: the old Active (about 400 bytes) leaks on a theme change, because
+    // palette() hands out 'static references. Fine until themes animate.
+    ACTIVE.store(Box::into_raw(make_active(theme)), Ordering::Release);
+    if !old.is_null() {
+        // Only the UI thread asks for brushes, and it uses them at once.
+        let old = unsafe { &*old };
+        for b in [old.edit_brush, old.chrome_brush, old.control_brush] {
+            unsafe { DeleteObject(b as HBRUSH) };
+        }
+    }
+    set_app_dark(dark);
+    true
+}
+
+pub fn theme() -> &'static Theme {
+    &active().theme
+}
 
 pub fn is_dark() -> bool {
-    DARK.load(Ordering::Relaxed)
+    active().theme.mode == Mode::Dark
 }
 
 pub fn palette() -> &'static Palette {
-    if is_dark() {
-        &DARK_PALETTE
-    } else {
-        &LIGHT_PALETTE
-    }
+    &active().palette
+}
+
+/// High contrast is on, so the system's own colors stay in editor and dialogs.
+pub fn system_colors() -> bool {
+    active().high_contrast
+}
+
+/// The apps' light/dark setting in Windows. Dark when Windows does not say.
+pub fn system_mode() -> Mode {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let name = wide("AppsUseLightTheme");
+    let (mut v, mut size) = (0u32, 4u32);
+    let rc = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut v as *mut u32).cast(), &mut size) };
+    if rc == 0 && v != 0 { Mode::Light } else { Mode::Dark }
 }
 
 /// The editor's syntax colors, indexed by the roles of syntax.rs (0 is the
-/// plain text), and the editor background. The values are the GitHub roles that
-/// the Markdown preview uses for code (preview.rs), so a .json tab and a json
-/// code block look the same. All pass WCAG AA on their background.
+/// plain text), and the editor background.
 /// Order: plain, key, string, constant, comment, keyword, entity, variable.
 pub fn syntax_colors() -> (COLORREF, [COLORREF; 8]) {
-    if is_dark() {
-        let roles = [rgb(0x7e, 0xe7, 0x87), rgb(0xa5, 0xd6, 0xff), rgb(0x79, 0xc0, 0xff), rgb(0x91, 0x98, 0xa1), rgb(0xff, 0x7b, 0x72), rgb(0xd2, 0xa8, 0xff), rgb(0xff, 0xa6, 0x57)];
-        (EDIT_BG, [EDIT_FG, roles[0], roles[1], roles[2], roles[3], roles[4], roles[5], roles[6]])
-    } else {
-        use windows_sys::Win32::Graphics::Gdi::{GetSysColor, COLOR_WINDOW, COLOR_WINDOWTEXT};
-        let (bg, fg) = unsafe { (GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_WINDOWTEXT)) };
-        let roles = [rgb(0x11, 0x63, 0x29), rgb(0x0a, 0x30, 0x69), rgb(0x05, 0x50, 0xae), rgb(0x59, 0x63, 0x6e), rgb(0xcf, 0x22, 0x2e), rgb(0x66, 0x39, 0xba), rgb(0x95, 0x38, 0x00)];
-        (bg, [fg, roles[0], roles[1], roles[2], roles[3], roles[4], roles[5], roles[6]])
+    let a = active();
+    if a.high_contrast {
+        return unsafe { (GetSysColor(COLOR_WINDOW), [GetSysColor(COLOR_WINDOWTEXT); 8]) };
     }
+    let (p, s) = (&a.palette, &a.palette.syntax);
+    (p.edit_bg, [p.edit_text, s.tag, s.string, s.constant, s.comment, s.keyword, s.entity, s.variable])
 }
 
 /// Windows high contrast is on: the editor keeps the system's two colors.
@@ -136,24 +232,6 @@ pub fn high_contrast() -> bool {
         hc.cbSize = std::mem::size_of::<HIGHCONTRASTW>() as u32;
         SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, &mut hc as *mut HIGHCONTRASTW as *mut _, 0) != 0 && hc.dwFlags & HCF_HIGHCONTRASTON != 0
     }
-}
-
-struct Brushes {
-    edit: HBRUSH,
-    chrome: HBRUSH,
-    control: HBRUSH,
-}
-
-fn brushes() -> &'static Brushes {
-    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let p = *B.get_or_init(|| unsafe {
-        Box::into_raw(Box::new(Brushes {
-            edit: CreateSolidBrush(EDIT_BG),
-            chrome: CreateSolidBrush(CHROME_BG),
-            control: CreateSolidBrush(CONTROL_BG),
-        })) as usize
-    });
-    unsafe { &*(p as *const Brushes) }
 }
 
 // ---------------------------------------------------------------- drawing
@@ -294,42 +372,22 @@ fn font_exists(face: &str) -> bool {
     hit
 }
 
+/// Give this process the bundled Geist Mono. It works by name, but Windows never
+/// lists it: `font_exists` and the font dialog do not see it.
 pub fn load_suite_fonts() -> bool {
     static LOADED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *LOADED.get_or_init(|| {
-        const GEIST: &[u8] = include_bytes!("../vendor/suite-tokens/fonts/Geist.ttf");
         const GEIST_MONO: &[u8] = include_bytes!("../vendor/suite-tokens/fonts/GeistMono.ttf");
-        let mut ok = false;
-        for bytes in [GEIST, GEIST_MONO] {
-            let mut count: u32 = 0;
-            let h = unsafe {
-                AddFontMemResourceEx(
-                    bytes.as_ptr().cast(),
-                    bytes.len() as u32,
-                    std::ptr::null(),
-                    &raw mut count,
-                )
-            };
-            if !h.is_null() {
-                ok = true;
-            }
-        }
-        ok
+        let mut count: u32 = 0;
+        !unsafe { AddFontMemResourceEx(GEIST_MONO.as_ptr().cast(), GEIST_MONO.len() as u32, std::ptr::null(), &raw mut count) }.is_null()
     })
 }
 
-/// Suite UI font (`Geist`), falling back to Windows 11/10 Segoe UI.
+/// The bars' and dialogs' font. Not the suite's Geist: GDI takes about 10 ms to
+/// prepare it at each start (measured 2026-12-27), a fifth of the start time.
 pub fn ui_face() -> &'static str {
     static F: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    F.get_or_init(|| {
-        if load_suite_fonts() && font_exists(suite_tokens::font::SANS) {
-            suite_tokens::font::SANS
-        } else if font_exists("Segoe UI Variable Text") {
-            "Segoe UI Variable Text"
-        } else {
-            "Segoe UI"
-        }
-    })
+    F.get_or_init(|| if font_exists("Segoe UI Variable Text") { "Segoe UI Variable Text" } else { "Segoe UI" })
 }
 
 /// Icon font for caption buttons and the like: Windows 11's, else Windows 10's.
@@ -386,8 +444,7 @@ fn uxtheme() -> &'static UxTheme {
 }
 
 /// Process-wide mode: popup menus, context menus and scrollbars follow this.
-pub fn set_app_dark(dark: bool) {
-    DARK.store(dark, Ordering::Relaxed);
+fn set_app_dark(dark: bool) {
     let u = uxtheme();
     unsafe {
         if let Some(f) = u.set_app_mode {
@@ -425,34 +482,36 @@ pub fn apply_control(hwnd: HWND, dark_theme: &str) {
     }
 }
 
-/// WM_CTLCOLOREDIT answer for the editor in dark mode; None in light mode (use DefWindowProc).
+/// WM_CTLCOLOREDIT answer for the editor; None in high contrast (use DefWindowProc).
 pub fn edit_color(hdc: HDC) -> Option<isize> {
-    if !is_dark() {
+    let a = active();
+    if a.high_contrast {
         return None;
     }
     unsafe {
-        SetTextColor(hdc, EDIT_FG);
-        SetBkColor(hdc, EDIT_BG);
+        SetTextColor(hdc, a.palette.edit_text);
+        SetBkColor(hdc, a.palette.edit_bg);
     }
-    Some(brushes().edit as isize)
+    Some(a.edit_brush)
 }
 
 /// Dialog controls: edits/combos get the control background, everything else chrome.
 pub fn dialog_ctlcolor(msg: u32, hdc: HDC) -> Option<isize> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX};
-    if !is_dark() {
+    let a = active();
+    if a.high_contrast {
         return None;
     }
+    let (bg, brush) = if msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX {
+        (a.palette.control, a.control_brush)
+    } else {
+        (a.palette.surface, a.chrome_brush)
+    };
     unsafe {
-        SetTextColor(hdc, CHROME_FG);
-        if msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX {
-            SetBkColor(hdc, CONTROL_BG);
-            Some(brushes().control as isize)
-        } else {
-            SetBkColor(hdc, CHROME_BG);
-            Some(brushes().chrome as isize)
-        }
+        SetTextColor(hdc, a.palette.text);
+        SetBkColor(hdc, bg);
     }
+    Some(brush)
 }
 
 /// Theme every child of a dialog by its window class.
@@ -499,11 +558,41 @@ mod tests {
     use super::*;
     use windows_sys::Win32::Graphics::Gdi::{DeleteObject, GetObjectW, DIBSECTION};
 
+    /// Every color comes from the theme, or a user's theme leaves odd patches.
+    #[test]
+    fn no_fixed_colors_outside_the_theme() {
+        fn scan(dir: &std::path::Path, bad: &mut Vec<String>) {
+            for p in std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()) {
+                if p.is_dir() {
+                    scan(&p, bad);
+                    continue;
+                }
+                // theme.rs makes the colors; the others hold them only as test data.
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                if ["theme.rs", "markdown.rs", "invariants.rs"].contains(&name.as_str()) {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap();
+                for (i, l) in text.split("#[cfg(test)]").next().unwrap_or("").lines().enumerate() {
+                    let hex = l.split("0x").skip(1).any(|h| h.bytes().take_while(u8::is_ascii_hexdigit).count() == 6);
+                    if hex || l.contains("rgb(") {
+                        bad.push(format!("{name}:{}: {}", i + 1, l.trim()));
+                    }
+                }
+            }
+        }
+        let mut bad = Vec::new();
+        scan(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut bad);
+        assert!(bad.is_empty(), "use theme::palette():\n{}", bad.join("\n"));
+    }
+
+    const ACCENT: COLORREF = colorref(0xE89B12);
+
     #[test]
     fn dot_bitmap_renders_centered_disc() {
-        assert!(dot_bitmap(0, 3.0, DARK_PALETTE.accent).is_null());
-        assert!(dot_bitmap(16, 0.0, DARK_PALETTE.accent).is_null());
-        let hbmp = dot_bitmap(16, 3.0, DARK_PALETTE.accent);
+        assert!(dot_bitmap(0, 3.0, ACCENT).is_null());
+        assert!(dot_bitmap(16, 0.0, ACCENT).is_null());
+        let hbmp = dot_bitmap(16, 3.0, ACCENT);
         assert!(!hbmp.is_null());
         unsafe {
             let mut ds: DIBSECTION = std::mem::zeroed();
@@ -514,9 +603,9 @@ mod tests {
             let pixels = std::slice::from_raw_parts(ds.dsBm.bmBits as *const u32, 16 * 16);
             // Corner is fully transparent.
             assert_eq!(pixels[0], 0);
-            // Center pixel is fully opaque with DARK_PALETTE.accent (Notepad ochre 0xE89B12 -> BGRA 0xFFE89B12).
+            // The center pixel is fully opaque (COLORREF 0x129BE8 -> BGRA 0xFFE89B12).
             let center = pixels[8 * 16 + 8];
-            assert_eq!(center, 0xFF000000 | DARK_S.accent);
+            assert_eq!(center, 0xFFE89B12);
             DeleteObject(hbmp);
         }
     }

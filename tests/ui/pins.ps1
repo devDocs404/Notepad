@@ -17,7 +17,7 @@ $script:failed = $false
 $stamp = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $from = "Notepad.Test.PinsFrom.$stamp"
 $to = "Notepad.Test.PinsTo.$stamp"
-$dir = Join-Path ([IO.Path]::GetTempPath()) "renotepad-pins-$stamp"
+$dir = Join-Path ([IO.Path]::GetTempPath()) "notepad-pins-$stamp"
 New-Item -ItemType Directory $dir | Out-Null
 $files = 'b first.txt', 'a second.log', 'gone.txt', 'script.ps1' | % { $p = Join-Path $dir $_; Set-Content $p 'x'; $p }
 $extra = Join-Path $dir 'open me.txt'; Set-Content $extra 'x'

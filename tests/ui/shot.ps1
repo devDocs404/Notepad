@@ -21,11 +21,13 @@ param(
   [switch]$Pane # show the folder pane on the folder of -File
 )
 . "$PSScriptRoot\lib.ps1"
+Set-Settings '' # dark
 
 $args_ = if ($File) { @("`"$((Resolve-Path $File).Path)`"") } else { @() }
 $p = Start-Process $Exe -ArgumentList $args_ -WindowStyle Hidden -PassThru
 $main = Wait-Top $p.Id 'Notepad' ([NullString]::Value); Start-Sleep -Milliseconds 300
 if ($Light) { Cmd $main 44 }
+if ($File -and -not $Pane) { Cmd $main 56 } # the folder pane shows by default
 if ($File) {
   for ($i = 1; $i -lt $Tabs; $i++) { Cmd $main 1; Type-Text ([Q]::VisibleEdit($main)) 'This is Notepad' }
   if ($Tabs -gt 1 -and $Dialog -ne 'save') { Cmd $main 12 } # Ctrl+Tab wraps back to the file (the save prompt needs the modified tab)
@@ -40,12 +42,11 @@ if ($File) {
 }
 if ($Preview) { Cmd $main 54 } # View > Markdown preview
 if ($Pane) {
-  Cmd $main 56; Start-Sleep -Milliseconds 800 # View > Folder pane: the root is the file's folder
+  Start-Sleep -Milliseconds 800 # the pane shows by default: its root is the file's folder
   Add-Type -Name TV -Namespace Shot -MemberDefinition '[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr p, IntPtr a, string c, string w);'
   $tree = [Shot.TV]::FindWindowExW($main, [IntPtr]::Zero, 'SysTreeView32', $null)
-  # Expand each folder under the root: select it (TVM_SELECTITEM), then a posted Right arrow lists it.
-  $root = [Q]::SendMessageW($tree, 0x110A, [IntPtr]0, [IntPtr]::Zero)  # TVM_GETNEXTITEM, TVGN_ROOT
-  $c = [Q]::SendMessageW($tree, 0x110A, [IntPtr]4, $root)              # TVGN_CHILD
+  # Expand each folder at the top level: select it (TVM_SELECTITEM), then a posted Right arrow lists it.
+  $c = [Q]::SendMessageW($tree, 0x110A, [IntPtr]0, [IntPtr]::Zero)     # TVM_GETNEXTITEM, TVGN_ROOT: the first item
   while ($c -ne [IntPtr]::Zero) {
     [Q]::SendMessageW($tree, 0x110B, [IntPtr]9, $c) | Out-Null           # TVGN_CARET
     [Q]::PostMessageW($tree, 0x100, [IntPtr]0x27, [IntPtr]1) | Out-Null; Start-Sleep -Milliseconds 400

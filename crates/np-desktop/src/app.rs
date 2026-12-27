@@ -1,0 +1,1352 @@
+//! The app without its window: what it knows, and `frame`, which draws it and
+//! handles one event. Everything of the system goes through `Host`, so tests
+//! run all of it on every system.
+
+use crate::commands::{Command, Keymap, MENUS};
+use crate::files::{Body, Show, Tab};
+use crate::find::FindBar;
+use crate::folder::Folder;
+use crate::settings::{Settings, State};
+use crate::settings_tab;
+use crate::themes;
+use np_core::encoding::Encoding;
+use np_core::fuzzy;
+use np_core::session::write_atomic;
+use np_editor::keys::Cmd;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant, SystemTime};
+use suite_theme::{App as Suite, Mode, Theme};
+use suite_ui::accesskit::Role;
+use suite_ui::{height, space, Cursor, Face, Fonts, Icon, Key, ListEvent, ListRow, Look, MenuEvent, MenuItem, Mods, Rect, TabEvent, Ui, BODY, SMALL};
+
+pub const NAME: &str = "Notepad";
+pub const REPO: &str = "devDocs404/Notepad";
+const TOP: f32 = 40.0;
+const BAR: f32 = 28.0;
+const STATUS: f32 = 24.0;
+const MAC: bool = cfg!(target_os = "macos");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowAct {
+    Drag,
+    /// To the left (-1) or right (1), up (-1) or down (1).
+    Resize(i8, i8),
+    Minimize,
+    Maximize,
+    Close,
+    New,
+}
+
+/// What the app needs from the system.
+pub trait Host {
+    fn window(&mut self, act: WindowAct);
+    fn open_files(&mut self, dir: Option<&Path>) -> Vec<PathBuf>;
+    fn save_file(&mut self, dir: Option<&Path>, name: &str) -> Option<PathBuf>;
+    fn pick_folder(&mut self, dir: Option<&Path>) -> Option<PathBuf>;
+    /// A file or an address, in its default app.
+    fn external(&mut self, target: &str) -> Result<(), String>;
+    fn reveal(&mut self, path: &Path) -> Result<(), String>;
+    fn trash(&mut self, path: &Path) -> Result<(), String>;
+    /// False: cancelled.
+    fn print(&mut self, title: &str, text: &str, font: &str, points: f32, wrap: bool) -> Result<bool, String>;
+    fn time_date(&mut self) -> String;
+    /// The newest release and its page, asked for in the background.
+    fn latest(&mut self) -> Option<Receiver<Result<(String, String), String>>>;
+}
+
+/// What a menu item, a row of the palette or a button of a question does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Act {
+    Nothing,
+    Run(Command),
+    /// Open one of `MENUS` beside this one.
+    Sub(usize),
+    Open(PathBuf),
+    Pin(PathBuf),
+    ClearRecent,
+    /// Set the text setting at this place of `ITEMS`.
+    Set(usize, String),
+    Encoding(Encoding),
+    Reopen(Encoding),
+    Eol(&'static str),
+    CloseTab(u64),
+    CloseOthers(u64),
+    /// Close it without saving, then go on with the next one.
+    Discard(u64, Box<Act>),
+    SaveThen(u64, Box<Act>),
+    WriteLossy(u64, PathBuf, Encoding),
+    Reload(u64),
+    Create(PathBuf),
+    Ask(Prompt),
+    Trash(PathBuf),
+    Reveal(PathBuf),
+    Copy(String),
+    External(String),
+}
+
+/// A question with one line of text as its answer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Prompt {
+    Goto,
+    NewFile(PathBuf),
+    NewFolder(PathBuf),
+    Rename(PathBuf),
+}
+
+struct Level {
+    label: String,
+    at: (f32, f32),
+    items: Vec<(MenuItem, Act)>,
+    selected: Option<usize>,
+    /// Of `MENUS`, when it is one of them: Left and Right go to the one beside it.
+    bar: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Search {
+    All,
+    Recent,
+    Theme(usize),
+    Font(usize),
+}
+
+struct Row {
+    icon: Option<Icon>,
+    label: String,
+    note: String,
+    act: Act,
+}
+
+enum Overlay {
+    Menu(Vec<Level>),
+    Palette { what: Search, query: String, rows: Vec<Row>, selected: usize },
+    Dialog { title: String, text: String, buttons: Vec<(String, Act)> },
+    Prompt { what: Prompt, value: String, error: String },
+}
+
+pub struct App {
+    pub tabs: Vec<Tab>,
+    pub current: usize,
+    pub settings: Settings,
+    pub state: State,
+    pub keys: Keymap,
+    pub theme: Rc<Theme>,
+    pub fonts: Fonts,
+    pub maximized: bool,
+    pub system_dark: bool,
+    pub host: Box<dyn Host>,
+    pub(crate) config: PathBuf,
+    /// None: another window has the session.
+    pub(crate) session: Option<PathBuf>,
+    pub(crate) next_id: u64,
+    pub(crate) save_at: Option<Instant>,
+    pub(crate) tail_at: Instant,
+    pub(crate) discarded: HashSet<u64>,
+    pub(crate) find: FindBar,
+    /// Only the text, until F11 again. Not remembered.
+    pub(crate) focus_mode: bool,
+    /// Part of a zoom step that the wheel has made.
+    zoom_by: f32,
+    pub(crate) folder: Folder,
+    /// The next frame gives the keyboard to the text.
+    pub(crate) focus_text: bool,
+    pub(crate) now: Instant,
+    /// The command that waits for its new key, in the Settings tab.
+    pub(crate) capture: Option<Command>,
+    message: Option<(String, Instant)>,
+    overlay: Option<Overlay>,
+    files: Vec<String>,
+    files_of: Option<Receiver<Vec<String>>>,
+    update: Option<(String, String)>,
+    update_of: Option<Receiver<Result<(String, String), String>>>,
+    /// Say it even when there is no update.
+    update_asked: bool,
+    shared_stamp: Option<(SystemTime, u64)>,
+    /// The search of the Settings tab, and a value there that is not complete yet.
+    pub(crate) settings_query: String,
+    pub(crate) settings_draft: Option<String>,
+}
+
+impl App {
+    /// Reads the settings in `config`. `session`: the folder of the open tabs.
+    pub fn new(config: PathBuf, session: Option<PathBuf>, fonts: Fonts, system_dark: bool, host: Box<dyn Host>) -> App {
+        let read = |f: &str| std::fs::read_to_string(config.join(f)).unwrap_or_default();
+        let settings = Settings::parse(&read("settings.toml"));
+        let state = State::parse(&read("state.toml"));
+        let keys = Keymap::parse(&read("keys.toml"));
+        let now = Instant::now();
+        let mut app = App {
+            tabs: Vec::new(),
+            current: 0,
+            find: FindBar::new(&state),
+            folder: Folder::default(),
+            maximized: state.maximized,
+            theme: Rc::new(Theme::builtin(Suite::Notepad, Mode::Dark)),
+            settings,
+            state,
+            keys,
+            fonts,
+            system_dark,
+            host,
+            config,
+            session,
+            next_id: 1,
+            save_at: None,
+            tail_at: now,
+            discarded: HashSet::new(),
+            focus_text: true,
+            now,
+            capture: None,
+            focus_mode: false,
+            zoom_by: 0.0,
+            message: None,
+            overlay: None,
+            files: Vec::new(),
+            files_of: None,
+            update: None,
+            update_of: None,
+            update_asked: false,
+            shared_stamp: None,
+            settings_query: String::new(),
+            settings_draft: None,
+        };
+        if !app.keys.problems.is_empty() {
+            app.say(format!("keys.toml: {}", app.keys.problems[0]));
+        }
+        app.fonts.set_family(Face::Sans, &app.settings.ui_font);
+        app.fonts.set_family(Face::Mono, &app.settings.face);
+        app.refresh_theme();
+        app.restore_session();
+        if app.tabs.is_empty() {
+            app.new_tab();
+        }
+        app.follow_tab();
+        app
+    }
+
+    pub fn start_update_check(&mut self) {
+        if self.settings.check_updates {
+            self.update_of = self.host.latest();
+        }
+    }
+
+    pub fn tab(&self) -> &Tab {
+        &self.tabs[self.current]
+    }
+
+    pub fn title(&self) -> String {
+        let t = self.tab();
+        format!("{}{} - {NAME}", if t.modified() { "*" } else { "" }, t.title())
+    }
+
+    /// A short note at the left of the status bar.
+    pub fn say(&mut self, text: impl Into<String>) {
+        self.message = Some((text.into(), self.now + Duration::from_secs(8)));
+    }
+
+    pub(crate) fn message_clear(&mut self) {
+        self.message = None;
+    }
+
+    pub(crate) fn dialog(&mut self, title: &str, text: impl Into<String>, buttons: Vec<(&str, Act)>) {
+        self.overlay = Some(Overlay::Dialog { title: title.into(), text: text.into(), buttons: buttons.into_iter().map(|(l, a)| (l.to_string(), a)).collect() });
+    }
+
+    pub(crate) fn error(&mut self, text: impl Into<String>) {
+        self.dialog(NAME, text, vec![("OK", Act::Nothing)]);
+    }
+
+    pub(crate) fn asking(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    // ------------------------------------------------------------ settings
+
+    pub(crate) fn themes_dir(&self) -> PathBuf {
+        self.config.join("themes")
+    }
+
+    pub(crate) fn refresh_theme(&mut self) {
+        let (mut theme, problem) = themes::active(&self.settings, &self.themes_dir(), self.system_dark);
+        // A theme that the user picked for this app stays: the shared one replaces the built-in ones.
+        let builtin = [suite_theme::DARK_ID, suite_theme::LIGHT_ID];
+        let own = if theme.mode == Mode::Dark { &self.settings.dark_theme } else { &self.settings.light_theme };
+        if self.settings.suite_theme && self.settings.accent.is_empty() && builtin.contains(&own.as_str()) {
+            self.shared_stamp = suite_theme::shared::stamp();
+            if let Some((shared, _)) = suite_theme::shared::load(Suite::Notepad) {
+                theme = shared.theme(Suite::Notepad, theme.mode);
+            }
+        }
+        if let Some(p) = problem {
+            self.say(p);
+        }
+        self.theme = Rc::new(theme);
+        for t in &mut self.tabs {
+            if let Body::Text(d) = &mut t.body {
+                d.editor.set_colors(self.theme.colors);
+            }
+        }
+        self.configure_tabs();
+    }
+
+    /// Changes settings: the file, the theme and the open tabs follow.
+    pub(crate) fn change(&mut self, f: impl FnOnce(&mut Settings)) {
+        let old = self.settings.clone();
+        f(&mut self.settings);
+        if self.settings == old {
+            return;
+        }
+        if let Err(e) = self.settings.save(&old, &self.config.join("settings.toml")) {
+            self.say(format!("Couldn't save the settings: {e}"));
+        }
+        self.settings_changed(&old);
+    }
+
+    fn settings_changed(&mut self, old: &Settings) {
+        if self.settings.ui_font != old.ui_font && !self.fonts.set_family(Face::Sans, &self.settings.ui_font) {
+            self.say(format!("There is no font {}", self.settings.ui_font));
+        }
+        if self.settings.face != old.face {
+            if !self.fonts.set_family(Face::Mono, &self.settings.face) {
+                self.say(format!("There is no font {}", self.settings.face));
+            }
+            for t in &mut self.tabs {
+                if let Body::Text(d) = &mut t.body {
+                    d.editor.fonts_changed();
+                }
+            }
+        }
+        if self.settings.show_hidden != old.show_hidden {
+            self.folder.refresh(self.settings.show_hidden);
+        }
+        self.refresh_theme();
+    }
+
+    /// After the user saved one of the app's own files in a tab or elsewhere.
+    pub(crate) fn reload_config(&mut self) {
+        let config = self.config.clone();
+        let read = |f: &str| std::fs::read_to_string(config.join(f));
+        if let Ok(text) = read("settings.toml") {
+            let new = Settings::parse(&text);
+            if new != self.settings {
+                let old = std::mem::replace(&mut self.settings, new);
+                self.settings_changed(&old);
+            }
+        }
+        self.keys = Keymap::parse(&read("keys.toml").unwrap_or_default());
+        if let Some(p) = self.keys.problems.first() {
+            self.say(format!("keys.toml: {p}"));
+        }
+        self.refresh_theme();
+    }
+
+    pub(crate) fn save_state(&mut self) {
+        self.state.match_case = self.find.query.case;
+        self.state.whole_word = self.find.query.word;
+        self.state.regex = self.find.query.regex;
+        let _ = write_atomic(&self.config.join("state.toml"), self.state.render().as_bytes());
+    }
+
+    /// The window got the focus: files may have changed meanwhile.
+    pub fn focused(&mut self) {
+        self.now = Instant::now();
+        self.folder.refresh(self.settings.show_hidden);
+        if self.settings.suite_theme && suite_theme::shared::stamp() != self.shared_stamp {
+            self.refresh_theme();
+        }
+        if !self.asking() {
+            self.check_external_change();
+        }
+    }
+
+    // ------------------------------------------------------------ commands
+
+    fn checked(&self, c: Command) -> Option<bool> {
+        let s = &self.settings;
+        let text = self.tab().text();
+        Some(match c {
+            Command::Wrap => s.wrap,
+            Command::LineNumbers => s.line_numbers,
+            Command::Syntax => s.syntax,
+            Command::StatusBar => s.status_bar,
+            Command::MenuBar => s.menu_bar,
+            Command::FolderPane => self.state.pane,
+            Command::FocusMode => self.focus_mode,
+            Command::Preview => text.map_or(matches!(self.tab().body, Body::View(_)), |d| d.show == Show::Full),
+            Command::SplitPreview => text.is_some_and(|d| d.show == Show::Split),
+            Command::FollowTail => text.is_some_and(|d| d.follow),
+            _ => return None,
+        })
+    }
+
+    fn can(&self, c: Command) -> bool {
+        use Command::*;
+        let t = self.tab();
+        let text = t.text().is_some();
+        match c {
+            Undo | Redo | Cut | Paste | Delete | TimeDate | Duplicate | FormatJson => t.text().is_some_and(|d| !d.read_only),
+            Copy | SelectAll | Find | FindNext | FindPrevious | Goto | Print => text,
+            Replace => t.text().is_some_and(|d| !d.read_only),
+            Save | SaveAs => t.text().is_some_and(|d| !d.read_only),
+            Reveal | FollowTail => t.path.is_some() && (c == Reveal || text),
+            Preview => t.can_preview(),
+            SplitPreview => t.is_markdown(),
+            _ => true,
+        }
+    }
+
+    pub fn run(&mut self, c: Command, ui: &mut Ui) {
+        if !self.can(c) {
+            return;
+        }
+        use Command::*;
+        match c {
+            New => self.new_tab(),
+            NewWindow => self.host.window(WindowAct::New),
+            Open => {
+                let dir = self.dir();
+                for p in self.host.open_files(dir.as_deref()) {
+                    self.open_path(&p, None);
+                }
+            }
+            OpenFolder => {
+                let dir = self.dir();
+                if let Some(p) = self.host.pick_folder(dir.as_deref()) {
+                    self.set_folder(p);
+                }
+            }
+            Recent => self.palette(Search::Recent, ui),
+            Save => {
+                self.save(self.current);
+            }
+            SaveAs => {
+                self.save_as(self.current);
+            }
+            SaveAll => {
+                for i in 0..self.tabs.len() {
+                    if self.tabs[i].modified() && !self.save(i) {
+                        self.current = i;
+                        break;
+                    }
+                }
+            }
+            Print => self.print(),
+            CloseTab => self.act(Act::CloseTab(self.tab().id), ui),
+            CloseWindow => self.close_window(),
+            Undo => self.edit(Cmd::Undo, ui),
+            Redo => self.edit(Cmd::Redo, ui),
+            Cut => self.edit(Cmd::Cut, ui),
+            Copy => self.edit(Cmd::Copy, ui),
+            Paste => self.edit(Cmd::Paste, ui),
+            Delete => self.edit(Cmd::Delete { back: false, word: false }, ui),
+            SelectAll => self.edit(Cmd::SelectAll, ui),
+            Duplicate => self.edit(Cmd::DuplicateLines, ui),
+            Command::Find | Replace => self.open_find(c == Replace, ui),
+            FindNext | FindPrevious if self.find.query.text.is_empty() => self.open_find(false, ui),
+            FindNext => self.find_next(false),
+            FindPrevious => self.find_next(true),
+            Goto => self.prompt(Prompt::Goto, ui),
+            TimeDate => {
+                let t: Vec<u16> = self.host.time_date().encode_utf16().collect();
+                if let Some(d) = self.text_mut() {
+                    d.editor.insert(&t);
+                }
+            }
+            FormatJson => self.format_json(),
+            ZoomIn => self.zoom(self.tab().zoom + 10),
+            ZoomOut => self.zoom(self.tab().zoom - 10),
+            ZoomReset => self.zoom(100),
+            Wrap => self.change(|s| s.wrap = !s.wrap),
+            LineNumbers => self.change(|s| s.line_numbers = !s.line_numbers),
+            Syntax => self.change(|s| s.syntax = !s.syntax),
+            StatusBar => self.change(|s| s.status_bar = !s.status_bar),
+            MenuBar => self.change(|s| s.menu_bar = !s.menu_bar),
+            FocusMode => {
+                self.focus_mode = !self.focus_mode;
+                self.configure_tabs();
+                ui.out.again = true;
+            }
+            FolderPane => {
+                self.state.pane = !self.state.pane;
+                self.focus_text = true;
+                self.follow_tab();
+            }
+            Reveal => {
+                self.state.pane = true;
+                self.follow_tab();
+            }
+            Preview => self.toggle_preview(Show::Full),
+            SplitPreview => self.toggle_preview(Show::Split),
+            FollowTail => {
+                let now = self.now;
+                if let Some(d) = self.text_mut() {
+                    d.follow = !d.follow;
+                    let end = d.editor.text().len();
+                    d.editor.select(end..end);
+                    let on = d.follow;
+                    self.tail_at = now;
+                    self.say(if on { "Following the end of the file." } else { "Stopped following." });
+                }
+            }
+            NextTab => self.select((self.current + 1) % self.tabs.len()),
+            PreviousTab => self.select((self.current + self.tabs.len() - 1) % self.tabs.len()),
+            Palette => self.palette(Search::All, ui),
+            Menu => self.main_menu((space::S8, TOP)),
+            Command::Settings => self.open_settings(),
+            DarkMode => {
+                let to = if self.theme.mode == Mode::Dark { "light" } else { "dark" };
+                self.change(|s| s.mode = to.into());
+            }
+            Command::Theme => {
+                let key = if self.theme.mode == Mode::Dark { "dark_theme" } else { "light_theme" };
+                let i = crate::settings::ITEMS.iter().position(|i| i.key == key).expect("item");
+                self.palette(Search::Theme(i), ui);
+            }
+            NewTheme => match themes::create(&self.theme, &self.themes_dir()) {
+                Ok(id) => {
+                    let dark = self.theme.mode == Mode::Dark;
+                    let file = self.themes_dir().join(format!("{id}.toml"));
+                    self.change(|s| if dark { s.dark_theme = id } else { s.light_theme = id });
+                    self.open_path(&file, None);
+                    self.say("Change a color and save: the app follows.");
+                }
+                Err(e) => self.error(format!("Couldn't write the theme: {e}")),
+            },
+            ThemesFolder => {
+                let dir = self.themes_dir();
+                let r = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| self.host.external(&dir.to_string_lossy()));
+                self.report(r);
+            }
+            SettingsFile | KeysFile => self.open_own_file(c == KeysFile),
+            Updates => {
+                self.update_asked = true;
+                self.update_of = self.host.latest();
+                self.say("Looking for updates...");
+            }
+            About => {
+                let text = format!("Version {}\n\nA fast text editor and document viewer for Windows, macOS and Linux.\nMIT licensed.", env!("CARGO_PKG_VERSION"));
+                self.dialog(NAME, text, vec![("Close", Act::Nothing), ("Website", Act::External(format!("https://github.com/{REPO}")))]);
+            }
+        }
+        ui.out.again = true;
+    }
+
+    fn edit(&mut self, cmd: Cmd, ui: &mut Ui) {
+        if let Body::Text(d) = &mut self.tabs[self.current].body {
+            d.editor.run(cmd, ui.clip);
+        }
+    }
+
+    pub(crate) fn report(&mut self, r: Result<(), String>) {
+        if let Err(e) = r {
+            self.error(e);
+        }
+    }
+
+    pub(crate) fn act(&mut self, a: Act, ui: &mut Ui) {
+        ui.out.again = true;
+        match a {
+            Act::Nothing | Act::Sub(_) => {}
+            Act::Run(c) => self.run(c, ui),
+            Act::Open(p) => self.open_path(&p, None),
+            Act::Pin(p) => {
+                match self.state.pins.iter().position(|x| *x == p) {
+                    Some(i) => drop(self.state.pins.remove(i)),
+                    None => self.state.pins.push(p),
+                }
+                self.save_state();
+            }
+            Act::ClearRecent => {
+                self.state.recent.clear();
+                self.save_state();
+            }
+            Act::Set(i, v) => self.change(|s| {
+                use crate::settings::Kind;
+                if let Kind::Choice(_, f) | Kind::Font(f) | Kind::Theme(f) | Kind::Text(f, _) = crate::settings::ITEMS[i].kind {
+                    *f(s) = v;
+                }
+            }),
+            Act::Encoding(e) => {
+                if let Some(d) = self.text_mut() {
+                    if d.encoding != e {
+                        d.encoding = e;
+                        d.editor.mark_unsaved();
+                        self.say(format!("Save writes the file as {}.", e.label()));
+                    }
+                }
+            }
+            Act::Reopen(e) => {
+                if self.tab().modified() {
+                    self.say("Save or undo your changes first.");
+                } else {
+                    self.reload(self.current, Some(e));
+                }
+            }
+            Act::Eol(eol) => {
+                if let Some(d) = self.text_mut() {
+                    let t = String::from_utf16_lossy(&d.editor.text()).replace("\r\n", "\n").replace('\r', "\n").replace('\n', eol);
+                    d.editor.replace_text(&t.encode_utf16().collect::<Vec<_>>());
+                }
+            }
+            Act::CloseTab(id) => self.close_tab(id),
+            Act::CloseOthers(id) => {
+                let next = self.tabs.iter().find(|t| t.id != id).map(|t| t.id);
+                if let Some(other) = next {
+                    let before = self.tabs.len();
+                    self.close_tab(other);
+                    if self.tabs.len() < before {
+                        self.act(Act::CloseOthers(id), ui);
+                    }
+                }
+            }
+            Act::Discard(id, then) => {
+                self.discarded.insert(id);
+                self.act(*then, ui);
+            }
+            Act::SaveThen(id, then) => {
+                if let Some(i) = self.index(id) {
+                    if self.save(i) {
+                        self.act(*then, ui);
+                    }
+                }
+            }
+            Act::WriteLossy(id, p, e) => {
+                if let Some(i) = self.index(id) {
+                    self.write(i, &p, e, true);
+                }
+            }
+            Act::Reload(id) => {
+                if let Some(i) = self.index(id) {
+                    let e = self.tabs[i].text().map(|d| d.encoding);
+                    self.reload(i, e);
+                }
+            }
+            Act::Create(p) => match std::fs::File::create_new(&p) {
+                Ok(_) => self.open_path(&p, None),
+                Err(e) => self.error(format!("{}\n{e}", p.display())),
+            },
+            Act::Ask(p) => self.prompt(p, ui),
+            Act::Trash(p) => {
+                let r = self.host.trash(&p);
+                self.report(r);
+                self.folder.refresh(self.settings.show_hidden);
+            }
+            Act::Reveal(p) => {
+                let r = self.host.reveal(&p);
+                self.report(r);
+            }
+            Act::Copy(t) => ui.clip.set(t),
+            Act::External(t) => {
+                let r = self.host.external(&t);
+                self.report(r);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ overlays
+
+    fn close_overlay(&mut self) {
+        self.overlay = None;
+        self.focus_text = true;
+    }
+
+    pub(crate) fn menu(&mut self, label: &str, at: (f32, f32), items: Vec<(MenuItem, Act)>) {
+        self.overlay = Some(Overlay::Menu(vec![Level { label: label.into(), at, items, selected: None, bar: None }]));
+    }
+
+    fn menu_of(&self, m: usize, at: (f32, f32)) -> Level {
+        let (label, list) = MENUS[m];
+        let mut items = Vec::new();
+        let mut line = false;
+        for c in list {
+            match c {
+                None => line = true,
+                Some(c) => {
+                    let mut i = MenuItem::new(c.label(), self.keys.text(*c));
+                    (i.checked, i.disabled, i.separate) = (self.checked(*c), !self.can(*c), line);
+                    items.push((i, Act::Run(*c)));
+                    line = false;
+                }
+            }
+        }
+        Level { label: label.into(), at, items, selected: None, bar: Some(m) }
+    }
+
+    fn main_menu(&mut self, at: (f32, f32)) {
+        let mut items: Vec<_> = MENUS.iter().enumerate().map(|(i, m)| (MenuItem::new(m.0, "\u{203A}"), Act::Sub(i))).collect();
+        for c in [Command::Palette, Command::CloseWindow] {
+            items.push((MenuItem { separate: c == Command::Palette, ..MenuItem::new(c.label(), self.keys.text(c)) }, Act::Run(c)));
+        }
+        self.overlay = Some(Overlay::Menu(vec![Level { label: "Menu".into(), at, items, selected: Some(0), bar: None }]));
+    }
+
+    pub(crate) fn palette(&mut self, what: Search, ui: &mut Ui) {
+        if what == Search::All {
+            self.collect_files();
+        }
+        let rows = self.palette_rows(what, "");
+        self.overlay = Some(Overlay::Palette { what, query: String::new(), rows, selected: 0 });
+        ui.focus_field("Search");
+    }
+
+    /// Lists the folder's files in the background: it can be a big one.
+    fn collect_files(&mut self) {
+        let Some(root) = self.folder.root().map(Path::to_path_buf) else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hidden = self.settings.show_hidden;
+        std::thread::spawn(move || tx.send(fuzzy::collect_files(&root, hidden, 50_000)));
+        self.files_of = Some(rx);
+    }
+
+    fn palette_rows(&self, what: Search, query: &str) -> Vec<Row> {
+        const MAX: usize = 100;
+        let file = |p: &PathBuf, icon| Row {
+            icon: Some(icon),
+            label: p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()),
+            note: p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned()),
+            act: Act::Open(p.clone()),
+        };
+        let only_commands = query.strip_prefix('>');
+        let q = only_commands.unwrap_or(query).trim();
+        let low = q.to_ascii_lowercase();
+        let score = |s: &str| fuzzy::fuzzy_score_lower(low.as_bytes(), s);
+        let ranked = |rows: Vec<Row>| {
+            let mut r: Vec<(i32, Row)> = rows.into_iter().filter_map(|r| Some((score(&r.label)?, r))).collect();
+            if !q.is_empty() {
+                r.sort_by_key(|r| -r.0);
+            }
+            r.into_iter().map(|r| r.1).take(MAX).collect::<Vec<_>>()
+        };
+        let recent = || {
+            let pins = self.state.pins.iter().map(|p| file(p, Icon::Pin));
+            pins.chain(self.state.recent.iter().filter(|p| !self.state.pins.contains(p)).map(|p| file(p, Icon::File))).collect::<Vec<_>>()
+        };
+        match what {
+            Search::Recent => {
+                let mut r = ranked(recent());
+                if q.is_empty() && !self.state.recent.is_empty() {
+                    r.push(Row { icon: Some(Icon::Close), label: "Clear this list".into(), note: "Pinned files stay".into(), act: Act::ClearRecent });
+                }
+                r
+            }
+            Search::Theme(i) => ranked(themes::list(&self.themes_dir()).into_iter().map(|(id, name)| Row { icon: None, label: name, note: String::new(), act: Act::Set(i, id) }).collect()),
+            Search::Font(i) => ranked(self.fonts.families().into_iter().map(|f| Row { icon: None, label: f.clone(), note: String::new(), act: Act::Set(i, f) }).collect()),
+            Search::All => {
+                let mut rows = Vec::new();
+                if only_commands.is_none() && q.is_empty() {
+                    rows.extend(recent().into_iter().take(5));
+                }
+                let commands = crate::commands::ALL.iter().filter(|c| self.can(**c));
+                rows.extend(ranked(commands.map(|c| Row { icon: Some(Icon::Right), label: c.label().into(), note: self.keys.text(*c), act: Act::Run(*c) }).collect()));
+                if let (None, false, Some(root)) = (only_commands, q.is_empty(), self.folder.root()) {
+                    let files = fuzzy::filter_files(&self.files, q, MAX).into_iter().map(|f| file(&root.join(f), Icon::File));
+                    // A name that fits a file well is more often a file than a command.
+                    let commands = std::mem::replace(&mut rows, files.collect());
+                    let at = rows.len().min(8);
+                    rows.splice(at..at, commands.into_iter().take(6));
+                }
+                rows
+            }
+        }
+    }
+
+    pub(crate) fn prompt(&mut self, what: Prompt, ui: &mut Ui) {
+        let value = match &what {
+            Prompt::Goto => self.tab().text().map_or(String::new(), |d| d.editor.position().0.to_string()),
+            Prompt::Rename(p) => p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()),
+            _ => String::new(),
+        };
+        self.overlay = Some(Overlay::Prompt { what, value, error: String::new() });
+        ui.focus_field("Value");
+    }
+
+    /// Runs the answer to a prompt. An error keeps it open.
+    fn answer(&mut self, what: &Prompt, value: &str) -> Result<(), String> {
+        let name = value.trim();
+        let good = |n: &str| if n.is_empty() || n.contains(['/', '\\']) || n == "." || n == ".." { Err("That is not a name.".to_string()) } else { Ok(()) };
+        match what {
+            Prompt::Goto => {
+                let line = name.parse().map_err(|_| "Type a line number.".to_string())?;
+                let ok = self.text_mut().is_some_and(|d| d.editor.goto_line(line));
+                if ok { Ok(()) } else { Err("The line number is beyond the total number of lines.".into()) }
+            }
+            Prompt::NewFile(dir) | Prompt::NewFolder(dir) => {
+                good(name)?;
+                let p = dir.join(name);
+                if matches!(what, Prompt::NewFolder(_)) {
+                    std::fs::create_dir(&p).map_err(|e| e.to_string())?;
+                } else {
+                    std::fs::File::create_new(&p).map_err(|e| e.to_string())?;
+                    self.open_path(&p, None);
+                }
+                self.folder.refresh(self.settings.show_hidden);
+                Ok(())
+            }
+            Prompt::Rename(from) => {
+                good(name)?;
+                let to = from.with_file_name(name);
+                if to == *from {
+                    return Ok(());
+                }
+                // Another name that differs only in case is the same file on Windows and macOS.
+                if to.exists() && !to.to_string_lossy().eq_ignore_ascii_case(&from.to_string_lossy()) {
+                    return Err("There is already a file with that name.".into());
+                }
+                std::fs::rename(from, &to).map_err(|e| e.to_string())?;
+                self.moved(from, &to);
+                self.folder.refresh(self.settings.show_hidden);
+                Ok(())
+            }
+        }
+    }
+
+    fn draw_overlay(&mut self, ui: &mut Ui) {
+        let Some(mut o) = self.overlay.take() else { return };
+        let mut done: Option<Act> = None;
+        match &mut o {
+            Overlay::Menu(levels) => {
+                let n = levels.len();
+                let mut event = None;
+                for (i, l) in levels.iter_mut().enumerate() {
+                    ui.enabled = i + 1 == n;
+                    let items: Vec<MenuItem> = l.items.iter().map(|i| i.0.clone()).collect();
+                    event = ui.menu(&l.label, l.at, &items, &mut l.selected);
+                }
+                ui.enabled = true;
+                let top = &levels[n - 1];
+                let sub = |i: usize| match top.items[i].1 {
+                    Act::Sub(m) => Some(m),
+                    _ => None,
+                };
+                let open = match event {
+                    Some(MenuEvent::Pick(i)) => sub(i).or_else(|| { done = Some(top.items[i].1.clone()); None }),
+                    Some(MenuEvent::Close) if n > 1 && ui.input.key.is_none() && !ui.input.pressed => { levels.pop(); None }
+                    Some(MenuEvent::Close) => { done = Some(Act::Nothing); None }
+                    Some(MenuEvent::Beside(1)) if top.selected.and_then(sub).is_some() => top.selected.and_then(sub),
+                    Some(MenuEvent::Beside(d)) => {
+                        if n > 1 && d < 0 {
+                            levels.pop();
+                        } else if let (1, Some(b)) = (n, top.bar) {
+                            let to = (b as i32 + d).rem_euclid(MENUS.len() as i32) as usize;
+                            let at = self.bar_at(to, ui);
+                            levels[0] = self.menu_of(to, at);
+                            levels[0].selected = Some(0);
+                        }
+                        None
+                    }
+                    None => None,
+                };
+                if let Some(m) = open {
+                    let at = (levels[n - 1].at.0 + 184.0, levels[n - 1].at.1 + m as f32 * height::COMPACT);
+                    let mut l = self.menu_of(m, at);
+                    l.selected = if ui.input.released { None } else { Some(0) };
+                    levels.push(l);
+                }
+            }
+            Overlay::Palette { what, query, rows, selected } => {
+                let w = (ui.size.0 - 32.0).min(620.0);
+                let h = (ui.size.1 - 80.0).min(440.0);
+                let r = Rect::new((ui.size.0 - w) / 2.0, 48.0, w, h);
+                if (ui.input.pressed && !r.contains(ui.input.mouse)) || ui.take_key(Key::Escape, Mods::default()) {
+                    done = Some(Act::Nothing);
+                }
+                ui.panel(r);
+                let mut inner = r.inset(space::S8, space::S8);
+                let hint = match what {
+                    Search::All => "Search files and commands (> for commands only)",
+                    Search::Recent => "Search recent files (right-click pins one)",
+                    Search::Theme(_) => "Search themes",
+                    Search::Font(_) => "Search fonts",
+                };
+                let field = inner.take_top(height::CONTROL);
+                inner.take_top(space::S8);
+                let event = ui.list(inner, "Results", rows.len(), Some(*selected).filter(|s| *s < rows.len()), true, |i| ListRow { icon: rows[i].icon, label: rows[i].label.clone(), note: rows[i].note.clone(), ..ListRow::default() });
+                let changed = ui.text_field(field, "Search", hint, query);
+                match event {
+                    Some(ListEvent::Select(i)) => {
+                        *selected = i;
+                        if ui.input.released {
+                            done = Some(rows[i].act.clone());
+                        }
+                    }
+                    Some(ListEvent::Open(i)) => done = Some(rows[i].act.clone()),
+                    Some(ListEvent::Menu(i)) => {
+                        if let Act::Open(p) = rows[i].act.clone() {
+                            self.act(Act::Pin(p), ui);
+                            *rows = self.palette_rows(*what, query);
+                        }
+                    }
+                    None => {}
+                }
+                if changed {
+                    *rows = self.palette_rows(*what, query);
+                    *selected = 0;
+                }
+            }
+            Overlay::Dialog { title, text, buttons } => {
+                let w = 440.0;
+                let (_, th) = ui.measure(text, BODY, Some(w - 2.0 * space::S24));
+                let lines = text.matches('\n').count() as f32 * 4.0;
+                let mut inner = ui.dialog(title, w, th + lines + 132.0);
+                let mut row = inner.take_bottom(height::CONTROL);
+                ui.paragraph(inner, text, BODY, ui.theme.colors.text_2);
+                for (i, (label, act)) in buttons.iter().enumerate().rev() {
+                    let w = (ui.measure(label, BODY, None).0 + space::S32).max(88.0);
+                    let b = row.take_right(w);
+                    row.take_right(space::S8);
+                    if ui.button(b, label, if i == 0 { Look::Primary } else { Look::Normal }) {
+                        done = Some(act.clone());
+                    }
+                }
+                if ui.take_key(Key::Escape, Mods::default()) {
+                    done = Some(Act::Nothing);
+                } else if ui.input.key == Some(Key::Enter) {
+                    ui.input.key = None;
+                    done = Some(buttons[0].1.clone());
+                }
+                ui.end();
+            }
+            Overlay::Prompt { what, value, error } => {
+                let (title, ok) = match what {
+                    Prompt::Goto => ("Go to line", "Go to"),
+                    Prompt::NewFile(_) => ("New file", "Create"),
+                    Prompt::NewFolder(_) => ("New folder", "Create"),
+                    Prompt::Rename(_) => ("Rename", "Rename"),
+                };
+                let mut inner = ui.dialog(title, 360.0, 190.0);
+                let id = ui.field_id("Value");
+                if ui.mem.focus.is_none_or(|f| f != id) && error.is_empty() && !ui.input.pressed && ui.input.key.is_none() {
+                    ui.focus_field("Value");
+                }
+                ui.text_field(inner.take_top(height::CONTROL), "Value", "", value);
+                if !error.is_empty() {
+                    let line = inner.take_top(24.0);
+                    ui.label(line, error, SMALL, ui.theme.colors.error);
+                }
+                let mut row = inner.take_bottom(height::CONTROL);
+                let go = ui.button(row.take_right(96.0), ok, Look::Primary) || ui.take_key(Key::Enter, Mods::default());
+                row.take_right(space::S8);
+                if ui.button(row.take_right(88.0), "Cancel", Look::Normal) || ui.take_key(Key::Escape, Mods::default()) {
+                    done = Some(Act::Nothing);
+                } else if go {
+                    match self.answer(what, value) {
+                        Ok(()) => done = Some(Act::Nothing),
+                        Err(e) => *error = e,
+                    }
+                    ui.out.again = true;
+                }
+                ui.end();
+            }
+        }
+        match done {
+            None => self.overlay = Some(o),
+            Some(a) => {
+                // An answer may already have opened the next question.
+                let next = self.overlay.take();
+                self.close_overlay();
+                self.overlay = next;
+                self.act(a, ui);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ the frame
+
+    /// Takes one event and draws the window.
+    pub fn frame(&mut self, ui: &mut Ui) {
+        self.now = ui.input.now;
+        self.poll(ui);
+        let clicked = ui.input.pressed || ui.input.key.is_some();
+        self.edges(ui);
+        if self.overlay.is_none() && self.capture.is_none() {
+            self.shortcuts(ui);
+            if ui.input.mods.main() && ui.input.wheel.1 != 0.0 && self.tab().text().is_some() {
+                // One notch of a mouse wheel is a step; a touchpad adds up to one.
+                self.zoom_by -= std::mem::take(&mut ui.input.wheel.1) / 54.0;
+                let steps = self.zoom_by.trunc();
+                self.zoom_by -= steps;
+                if steps != 0.0 {
+                    self.zoom((self.tab().zoom as f32 + steps * 10.0).max(0.0) as _);
+                }
+            }
+        }
+        let overlay = self.overlay.is_some();
+        ui.enabled = !overlay;
+        let c = ui.theme.colors;
+        ui.mem.row = match self.settings.density.as_str() {
+            "compact" => 24.0,
+            "roomy" => 34.0,
+            _ => 0.0,
+        };
+        // Focus mode leaves the text, its name and the window buttons.
+        let bars = !self.focus_mode;
+        let mut all = Rect::new(0.0, 0.0, ui.size.0, ui.size.1);
+        ui.fill(all, 0.0, c.bg);
+        let top = all.take_top(TOP);
+        self.top_bar(ui, top);
+        if bars && self.settings.menu_bar {
+            let r = all.take_top(BAR);
+            self.menu_bar(ui, r);
+        }
+        if bars && self.settings.status_bar {
+            let r = all.take_bottom(STATUS);
+            self.status_bar(ui, r);
+        }
+        if bars && self.state.pane && self.folder.root().is_some() && all.w > 400.0 {
+            let w = self.state.pane_width.clamp(140.0, all.w - 240.0);
+            let right = self.settings.pane_side == "right";
+            let r = if right { all.take_right(w) } else { all.take_left(w) };
+            self.folder_pane(ui, r);
+            let line = if right { all.take_right(1.0) } else { all.take_left(1.0) };
+            let by = ui.splitter(line, "Width of the folder pane");
+            if by != 0.0 {
+                self.state.pane_width = (if right { w - by } else { w + by }).clamp(140.0, all.w.max(140.0));
+                ui.out.again = true;
+            }
+        }
+        if self.find.open && self.tab().text().is_some() {
+            let r = all.take_top(if self.find.replace { 80.0 } else { 40.0 });
+            self.find_bar(ui, r);
+        }
+        self.content(ui, all);
+        ui.enabled = true;
+        // Only what was open before this event: the click that opened it is not for it.
+        if overlay {
+            self.draw_overlay(ui);
+        } else if self.overlay.is_some() {
+            ui.out.again = true;
+        }
+        if clicked && self.save_at.is_none() {
+            self.save_at = Some(self.now + Duration::from_secs(2));
+        }
+        if ui.out.again || self.overlay.is_none() && ui.mem.focus.is_none() {
+            self.focus_text |= ui.mem.focus.is_none();
+            ui.out.again |= self.focus_text && self.tab().text().is_some_and(|d| d.show != Show::Full);
+        }
+    }
+
+    fn poll(&mut self, ui: &mut Ui) {
+        const POLL: Duration = Duration::from_millis(40);
+        if let Some(rx) = &self.files_of {
+            match rx.try_recv() {
+                Ok(files) => {
+                    self.files = files;
+                    self.files_of = None;
+                    if let Some(Overlay::Palette { what: what @ Search::All, query, .. }) = &self.overlay {
+                        let new = self.palette_rows(*what, query);
+                        if let Some(Overlay::Palette { rows, .. }) = &mut self.overlay {
+                            *rows = new;
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => ui.wake_in(POLL),
+                Err(_) => self.files_of = None,
+            }
+        }
+        if let Some(rx) = &self.update_of {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.update_of = None;
+                    self.update_answer(r);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => ui.wake_in(POLL * 5),
+                Err(_) => self.update_of = None,
+            }
+        }
+        if let Some((_, until)) = &self.message {
+            if self.now >= *until {
+                self.message = None;
+            } else {
+                ui.wake_in(*until - self.now);
+            }
+        }
+        if let Some(at) = self.save_at {
+            if self.now >= at {
+                self.save_at = None;
+                self.save_session();
+            } else {
+                ui.wake_in(at - self.now);
+            }
+        }
+        if self.tabs.iter().any(|t| t.text().is_some_and(|d| d.follow)) {
+            if self.now >= self.tail_at {
+                self.tail_at = self.now + Duration::from_millis(500);
+                self.poll_tail();
+            }
+            ui.wake_in(self.tail_at.saturating_duration_since(self.now));
+        }
+    }
+
+    fn update_answer(&mut self, r: Result<(String, String), String>) {
+        let asked = std::mem::take(&mut self.update_asked);
+        match r {
+            Ok((tag, page)) if suite_platform::is_newer(&tag, env!("CARGO_PKG_VERSION")) => {
+                if asked {
+                    self.dialog("Update available", format!("Version {tag} is available. You have {}.", env!("CARGO_PKG_VERSION")), vec![("Open the download page", Act::External(page.clone())), ("Later", Act::Nothing)]);
+                }
+                self.update = Some((tag, page));
+            }
+            Ok(_) if asked => self.dialog(NAME, "You have the newest version.", vec![("OK", Act::Nothing)]),
+            Err(e) if asked => self.error(format!("Couldn't look for updates.\n{e}")),
+            _ => {}
+        }
+    }
+
+    /// The window has no frame of its own on Windows and Linux: its edges resize it.
+    fn edges(&mut self, ui: &mut Ui) {
+        if MAC || self.maximized || ui.input.down && !ui.input.pressed {
+            return;
+        }
+        let (x, y) = ui.input.mouse;
+        let (w, h) = ui.size;
+        if x < 0.0 || y < 0.0 || x > w || y > h {
+            return;
+        }
+        let side = |v: f32, max: f32, e: f32| if v < e { -1 } else if v > max - e { 1 } else { 0 };
+        let (mut dx, mut dy) = (side(x, w, 4.0), side(y, h, 4.0));
+        if dx != 0 || dy != 0 {
+            // Corners are easier to hit.
+            (dx, dy) = (side(x, w, 12.0), side(y, h, 12.0));
+        } else {
+            return;
+        }
+        ui.out.cursor = match (dx, dy) {
+            (_, 0) => Cursor::ResizeH,
+            (0, _) => Cursor::ResizeV,
+            (a, b) if a == b => Cursor::ResizeNwse,
+            _ => Cursor::ResizeNesw,
+        };
+        if ui.input.pressed {
+            ui.input.pressed = false;
+            self.host.window(WindowAct::Resize(dx, dy));
+        }
+    }
+
+    fn shortcuts(&mut self, ui: &mut Ui) {
+        let Some(key) = ui.input.key else { return };
+        if key == Key::Escape && self.find.open {
+            ui.input.key = None;
+            self.find.open = false;
+            self.focus_text = true;
+            ui.out.again = true;
+            return;
+        }
+        let Some(c) = self.keys.command(key, ui.input.mods) else { return };
+        // In a field, its own keys work on it.
+        if c.is_edit() && !self.text_focused(ui) {
+            return;
+        }
+        ui.input.key = None;
+        ui.input.text.clear();
+        self.run(c, ui);
+    }
+
+    fn text_focused(&self, ui: &Ui) -> bool {
+        // Any widget of the tab may have it; a field of the find bar or the settings does not count.
+        self.tab().text().is_some() && ui.mem.focus.is_none_or(|f| self.tab().editor_id == Some(f))
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui, mut r: Rect) {
+        let c = ui.theme.colors;
+        ui.begin("top", Role::TitleBar, "", r);
+        let whole = r;
+        if MAC {
+            r.take_left(76.0);
+        } else {
+            for (icon, label, act) in [
+                (Icon::Close, "Close window", WindowAct::Close),
+                (if self.maximized { Icon::Restore } else { Icon::Maximize }, if self.maximized { "Restore" } else { "Maximize" }, WindowAct::Maximize),
+                (Icon::Minus, "Minimize", WindowAct::Minimize),
+            ] {
+                let b = r.take_right(44.0);
+                let id = ui.id(label);
+                let a = ui.interact(id, b, false);
+                let red = act == WindowAct::Close && a.hovered;
+                if a.hovered {
+                    ui.fill(b, 0.0, if red { c.error } else if a.held { c.surface_3 } else { c.surface_2 });
+                }
+                ui.icon(b, icon, 14.0, if red { suite_theme::ink_on(c.error) } else { c.text_2 });
+                ui.node(id, Role::Button, label, b, |n| n.add_action(suite_ui::accesskit::Action::Click));
+                if a.clicked {
+                    if act == WindowAct::Close { self.close_window() } else { self.host.window(act) }
+                }
+            }
+        }
+        r.take_left(space::S4);
+        if !self.settings.menu_bar {
+            let b = r.take_left(36.0).center(30.0, 30.0);
+            if ui.icon_button(b, Icon::Menu, "Menu", false) {
+                self.main_menu((b.x, b.bottom() + 4.0));
+            }
+        }
+        let find = r.take_right(36.0).center(30.0, 30.0);
+        if !self.focus_mode && ui.icon_button(find, Icon::Search, "Search files and commands", false) {
+            self.run(Command::Palette, ui);
+        }
+        // Some room is always left to move the window by.
+        let room = Rect { w: (r.w - 48.0).max(100.0), ..r };
+        let tabs: Vec<suite_ui::Tab> = self.tabs.iter().map(|t| suite_ui::Tab { title: t.title(), hint: t.path.as_ref().map_or(String::new(), |p| p.to_string_lossy().into_owned()), modified: t.modified() }).collect();
+        let hide = self.focus_mode || self.settings.tabs == "never" || self.settings.tabs == "many" && tabs.len() < 2;
+        let (used, event) = if hide {
+            let t = &tabs[self.current];
+            let name = if t.modified { format!("{} (not saved)", t.title) } else { t.title.clone() };
+            ui.label(Rect { x: room.x + space::S8, w: room.w - space::S8, ..room }, &name, BODY, c.text_2);
+            (0.0, None)
+        } else {
+            ui.tabs(room, &tabs, self.current)
+        };
+        match event {
+            Some(TabEvent::Select(i)) => self.select(i),
+            Some(TabEvent::Close(i)) => self.close_tab(self.tabs[i].id),
+            Some(TabEvent::New) => self.new_tab(),
+            Some(TabEvent::Move(a, b)) => {
+                let t = self.tabs.remove(a);
+                self.tabs.insert(b, t);
+                self.current = b;
+            }
+            Some(TabEvent::Menu(i)) => {
+                let t = &self.tabs[i];
+                let has = t.path.is_none();
+                let path = t.path.clone().unwrap_or_default();
+                let on = |l: &str, off| MenuItem { disabled: off, ..MenuItem::new(l, "") };
+                let items = vec![
+                    (MenuItem::new("Close tab", ""), Act::CloseTab(t.id)),
+                    (on("Close other tabs", self.tabs.len() < 2), Act::CloseOthers(t.id)),
+                    (MenuItem { separate: true, ..on("Copy path", has) }, Act::Copy(path.to_string_lossy().into_owned())),
+                    (on("Show in the file manager", has), Act::Reveal(path.clone())),
+                    (on("Rename...", has), Act::Ask(Prompt::Rename(path))),
+                ];
+                self.menu("Tab", ui.input.mouse, items);
+            }
+            None => {}
+        }
+        r.take_left(used);
+        let id = ui.id("drag");
+        let free = Rect { h: whole.h, ..r };
+        let a = ui.interact(id, free, false);
+        if a.double {
+            self.host.window(WindowAct::Maximize);
+        } else if ui.input.pressed && a.held {
+            ui.mem.active = None;
+            self.host.window(WindowAct::Drag);
+        }
+        ui.end();
+    }
+
+    fn bar_at(&self, i: usize, ui: &mut Ui) -> (f32, f32) {
+        let mut x = space::S4;
+        for m in &MENUS[..i] {
+            x += ui.measure(m.0, BODY, None).0 + space::S20;
+        }
+        (x, TOP + BAR)
+    }
+
+    fn menu_bar(&mut self, ui: &mut Ui, r: Rect) {
+        let c = ui.theme.colors;
+        ui.begin("menus", Role::MenuBar, "Menu bar", r);
+        for (i, m) in MENUS.iter().enumerate() {
+            let at = self.bar_at(i, ui);
+            let b = Rect::new(at.0, r.y, ui.measure(m.0, BODY, None).0 + space::S20, r.h);
+            let id = ui.id(i);
+            let a = ui.interact(id, b, false);
+            if a.hovered {
+                ui.fill(b.inset(0.0, 2.0), 4.0, c.surface_2);
+            }
+            ui.text(b, m.0, BODY, c.text, 0.5);
+            ui.node(id, Role::MenuItem, m.0, b, |n| n.add_action(suite_ui::accesskit::Action::Click));
+            if a.clicked {
+                self.overlay = Some(Overlay::Menu(vec![self.menu_of(i, at)]));
+            }
+        }
+        ui.end();
+    }
+
+    fn status_bar(&mut self, ui: &mut Ui, r: Rect) {
+        let c = ui.theme.colors;
+        ui.fill(r, 0.0, c.surface);
+        ui.fill(Rect { h: 1.0, ..r }, 0.0, c.border);
+        ui.begin("status", Role::Status, "Status bar", r);
+        // (name, value, what a click does), from the right.
+        let mut parts: Vec<(String, String, Option<Act>)> = Vec::new();
+        let t = self.tab();
+        match &t.body {
+            Body::Text(d) => {
+                let (line, col) = d.editor.position();
+                parts.push(("Encoding".into(), d.encoding.label().into(), Some(Act::Nothing)));
+                parts.push(("Line ends".into(), d.editor.eol_label().into(), Some(Act::Nothing)));
+                parts.push(("Zoom".into(), format!("{}%", t.zoom), Some(Act::Run(Command::ZoomReset))));
+                parts.push(("Position".into(), format!("Ln {line}, Col {col}"), Some(Act::Run(Command::Goto))));
+            }
+            Body::View(v) => parts.extend(v.status().into_iter().rev().map(|(n, v)| (n, v, None))),
+            _ => {}
+        }
+        let mut x = r.right() - space::S8;
+        let mut clicked = None;
+        for (name, value, act) in &parts {
+            x -= ui.measure(value, SMALL, None).0 + space::S16;
+            if x > 60.0 && ui.status(x, r, name, value, act.is_some()).1 {
+                clicked = Some((name.clone(), act.clone(), x));
+            }
+        }
+        if let Some((tag, page)) = &self.update {
+            let text = format!("Update to {tag}");
+            x -= ui.measure(&text, SMALL, None).0 + space::S16;
+            if ui.status(x, r, "Update", &text, true).1 {
+                clicked = Some((String::new(), Some(Act::External(page.clone())), x));
+            }
+        }
+        if let Some((m, _)) = &self.message {
+            let at = Rect::new(r.x + space::S12, r.y, (x - r.x - space::S16).max(0.0), r.h);
+            ui.label(at, m, SMALL, c.text_2);
+        }
+        ui.end();
+        match clicked {
+            Some((n, _, x)) if n == "Encoding" => {
+                let now = self.tab().text().map(|d| d.encoding);
+                let mut items: Vec<_> = Encoding::ALL.iter().map(|e| (MenuItem { checked: Some(Some(*e) == now), ..MenuItem::new(format!("Save as {}", e.label()), "") }, Act::Encoding(*e))).collect();
+                if self.tab().path.is_some() {
+                    items.extend(Encoding::ALL.iter().enumerate().map(|(i, e)| (MenuItem { separate: i == 0, ..MenuItem::new(format!("Reopen as {}", e.label()), "") }, Act::Reopen(*e))));
+                }
+                self.menu("Encoding", (x, r.y - 340.0), items);
+            }
+            Some((n, _, x)) if n == "Line ends" => {
+                let now = self.tab().text().map_or("", |d| d.editor.eol_label());
+                let items = [("Windows (CRLF)", "\r\n"), ("Unix (LF)", "\n"), ("Macintosh (CR)", "\r")];
+                self.menu("Line ends", (x, r.y - 96.0), items.map(|(l, e)| (MenuItem { checked: Some(l == now), ..MenuItem::new(l, "") }, Act::Eol(e))).into());
+            }
+            Some((_, Some(act), _)) => self.act(act, ui),
+            _ => {}
+        }
+    }
+
+    fn content(&mut self, ui: &mut Ui, r: Rect) {
+        let c = ui.theme.colors;
+        ui.fill(r, 0.0, c.editor_bg);
+        let id = self.tab().id;
+        ui.begin(("tab", id), Role::TabPanel, &self.tab().title(), r);
+        match &self.tab().body {
+            Body::Text(_) => self.text_tab(ui, r),
+            Body::Settings => settings_tab::frame(self, ui, r),
+            Body::Gate(..) => self.gate(ui, r),
+            Body::View(_) => {
+                let Body::View(v) = &mut self.tabs[self.current].body else { unreachable!() };
+                let e = v.frame(ui, r);
+                self.view_event(e, ui);
+            }
+        }
+        ui.end();
+    }
+
+    pub(crate) fn view_event(&mut self, e: Option<np_viewers::Event>, ui: &mut Ui) {
+        match e {
+            Some(np_viewers::Event::Open(p)) => self.act(Act::Open(p), ui),
+            Some(np_viewers::Event::Link(u)) => self.act(Act::External(u), ui),
+            Some(np_viewers::Event::Message(m)) => self.say(m),
+            None => return,
+        }
+        ui.out.again = true;
+    }
+}

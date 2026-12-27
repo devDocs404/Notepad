@@ -36,7 +36,7 @@ BEGIN
       VALUE "FileDescription", "Notepad"
       VALUE "FileVersion", "{version}"
       VALUE "InternalName", "Notepad"
-      VALUE "LegalCopyright", "© 2026 devDocs404. Based on RE:Notepad © 2026 Nikko Gonzales. MIT licensed."
+      VALUE "LegalCopyright", "© 2026 devDocs404. MIT licensed."
       VALUE "OriginalFilename", "Notepad.exe"
       VALUE "ProductName", "Notepad"
       VALUE "ProductVersion", "{version}"

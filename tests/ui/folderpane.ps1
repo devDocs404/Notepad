@@ -5,13 +5,14 @@
 # - Right arrow on a folder lists it (lazy load).
 # - A file made or deleted on disk shows or goes without a refresh (watcher).
 # - Rename in place renames the file on disk and the title of its open tab.
-# - New file makes "New Text Document.txt" and starts its rename.
+# - New file asks for a name, makes the file and opens it.
 # - Delete moves a file to the Recycle Bin, and its open tab becomes modified.
 # - View > Folder pane hides and shows the pane. A narrow window hides it.
 # - A splitter drag changes the pane width.
 # - The pane, its root and its width come back at the next start. Close folder hides it.
 # The rename needs an active window (the label editor ends when it has no
-# focus), so this script shows a normal window. Run it on the test PC.
+# focus), so this script shows a normal window. Run it on the test PC, and not
+# beside other scripts: it takes the focus from their windows.
 # Usage: pwsh tests/ui/folderpane.ps1 [-Exe target\release\Notepad.exe]
 param([string]$Exe = (Join-Path $PSScriptRoot '..\..\target\debug\Notepad.exe'))
 . "$PSScriptRoot\lib.ps1"
@@ -60,8 +61,10 @@ public static class T {
 $TVGN_ROOT, $TVGN_NEXT, $TVGN_CHILD, $TVGN_CARET = 0, 1, 4, 9
 $TVIS_BOLD, $TVIS_EXPANDED = 0x10, 0x20
 $WM_KEYDOWN = 0x100
+# The root folder has no row: its name is in the pane's header, its items at the top level.
+$rootItem = [IntPtr](-0x10000) # TVI_ROOT
 
-$Dir = Join-Path $env:TEMP "renotepad-folderpane-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+$Dir = Join-Path $env:TEMP "notepad-folderpane-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
 $Root = Join-Path $Dir 'root'
 New-Item -ItemType Directory -Force (Join-Path $Root 'sub') | Out-Null
 foreach ($f in 'file10.txt', 'file2.txt', 'z.txt', 'sub\a.txt', 'sub\b.md') { Set-Content (Join-Path $Root $f) 'x' }
@@ -100,10 +103,8 @@ function Start-App([string]$arg) {
 
 try {
 Start-App $Root
-$rootItem = [T]::Next($tree, [IntPtr]::Zero, $TVGN_ROOT)
 Wait-For { (Names $rootItem) -notmatch 'Loading' -and (Names $rootItem) -ne '' }
 Check 'a folder argument shows the pane' ([T]::Visible($tree)) $true
-Check 'the root item is the folder' ([T]::Text($tree, $p.Id, $rootItem)) 'root'
 Check 'folders first, Explorer number order, no hidden file' (Names $rootItem) 'sub,file2.txt,file10.txt,z.txt'
 Check 'no file opens' (Title $main) 'Untitled - Notepad'
 
@@ -153,14 +154,18 @@ $box = Wait-Top $p.Id 'NotepadDialog' 'Notepad'
 Check 'a bad name is refused with a message' ("$($box -ne [IntPtr]::Zero) $(Test-Path (Join-Path $Root 'file3.txt'))") 'True True'
 if ($box -ne [IntPtr]::Zero) { [Q]::PostMessageW($box, $WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null; Start-Sleep -Milliseconds 400 }
 
-Select-Item $rootItem; Cmd $main 204 # New file
-Wait-For { [Q]::SendMessageW($tree, 0x110F, [IntPtr]::Zero, [IntPtr]::Zero) -ne [IntPtr]::Zero }
-Check 'New file makes the file' (Test-Path (Join-Path $Root 'New Text Document.txt')) $true
-Check 'and starts its rename' ([Q]::SendMessageW($tree, 0x110F, [IntPtr]::Zero, [IntPtr]::Zero) -ne [IntPtr]::Zero) $true
-[Q]::SendMessageW($tree, 0x1116, [IntPtr]1, [IntPtr]::Zero) | Out-Null; Start-Sleep -Milliseconds 300 # cancel the edit
+Select-Item ([IntPtr]::Zero); Cmd $main 204 # New file, in the root
+$box = Wait-Top $p.Id 'NotepadDialog' ([NullString]::Value)
+Check 'New file asks for a name' ($box -ne [IntPtr]::Zero) $true
+[Q]::SendMessageW([Q]::GetDlgItem($box, 258), 0x0C, [IntPtr]::Zero, 'made.txt') | Out-Null
+Cmd $box 1 # OK
+Wait-For { (Title $main) -like 'made.txt*' }
+Check 'it makes the file' (Test-Path (Join-Path $Root 'made.txt')) $true
+Check 'and opens it' (Title $main) 'made.txt - Notepad'
 
 # Delete the open file: the shell asks, we answer Yes; the tab stays, now modified.
 $rn = Item 'renamed.txt' $rootItem
+Select-Item $rn; Key $tree 0x0D # its tab in front
 Select-Item $rn; Key $tree 0x2E # Del
 $ask = [IntPtr]::Zero
 for ($i = 0; $i -lt 50 -and $ask -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 100; $ask = [Q]::Top($p.Id, '#32770', [NullString]::Value) }
@@ -185,13 +190,18 @@ Check 'a wide window shows it again' ([T]::Visible($tree)) $true
 $w0 = [T]::Width($tree)
 $y = 300
 $down = [IntPtr](($y -shl 16) -bor ($w0 + 2)); $move = [IntPtr](($y -shl 16) -bor ($w0 + 82))
-# Sent, not posted: the capture makes Windows add a move at the real pointer, which
-# must not come between them when the pointer rests over the window.
-[Q]::SendMessageW($main, 0x201, [IntPtr]1, $down) | Out-Null
-[Q]::SendMessageW($main, 0x200, [IntPtr]1, $move) | Out-Null
-[Q]::SendMessageW($main, 0x202, [IntPtr]0, $move) | Out-Null; Start-Sleep -Milliseconds 300
-$w1 = [T]::Width($tree)
-Check 'a splitter drag widens the pane' ($w1 -eq $w0 + 80) $true
+# Sent, not posted: the capture makes Windows add a move at the real pointer. One
+# that comes in between, near the left edge, drags the pane shut: then again.
+foreach ($try in 1..3) {
+  [Q]::SendMessageW($main, 0x201, [IntPtr]1, $down) | Out-Null
+  [Q]::SendMessageW($main, 0x200, [IntPtr]1, $move) | Out-Null
+  [Q]::SendMessageW($main, 0x202, [IntPtr]0, $move) | Out-Null; Start-Sleep -Milliseconds 300
+  $w1 = [T]::Width($tree); $on = [T]::Visible($tree)
+  if ($on) { break }
+  "  splitter drag: the pane closed on try $try"
+  if ($try -lt 3) { Cmd $main 56 }
+}
+Check 'a splitter drag widens the pane' "$on $w1" "True $($w0 + 80)"
 
 # Close: the tab is modified, so answer the save prompt with Don't save.
 [Q]::PostMessageW($main, $WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
@@ -203,9 +213,8 @@ Check 'the pane state is saved' ("$($k.fFolderPane) $($k.FolderRoot)") "1 $Root"
 Check 'a chosen root is saved as chosen' ($k.fFolderRootChosen) 1
 
 Start-App ''
-$rootItem = [T]::Next($tree, [IntPtr]::Zero, $TVGN_ROOT)
 Wait-For { (Names $rootItem) -notmatch 'Loading' -and (Names $rootItem) -ne '' }
-Check 'the pane comes back at the next start' ("$([T]::Visible($tree)) $([T]::Text($tree, $p.Id, $rootItem))") 'True root'
+Check 'the pane comes back at the next start' ("$([T]::Visible($tree)) $(Names $rootItem)") 'True sub,file3.txt,file10.txt,made.txt'
 Check 'with its width' ([T]::Width($tree)) $w1
 Cmd $main 212 # Close folder
 Check 'Close folder hides the pane' ([T]::Visible($tree)) $false
@@ -225,9 +234,8 @@ Set-ItemProperty $TestKey -Name fFolderPane -Value 1 -Type DWord
 Set-ItemProperty $TestKey -Name FolderRoot -Value $Root -Type String
 Remove-ItemProperty $TestKey -Name fFolderRootChosen -ErrorAction SilentlyContinue
 Start-App (Join-Path $Other 'b.txt')
-$rootItem = [T]::Next($tree, [IntPtr]::Zero, $TVGN_ROOT)
 Wait-For { (Names $rootItem) -notmatch 'Loading' -and (Names $rootItem) -ne '' }
-Check 'an automatic root moves to the opened file folder' ([T]::Text($tree, $p.Id, $rootItem)) 'other'
+Check 'an automatic root moves to the opened file folder' (Names $rootItem) 'b.txt'
 $b = Item 'b.txt' $rootItem
 Check 'and the opened file shows in bold' (($b -ne [IntPtr]::Zero) -and (([T]::State($tree, $b) -band $TVIS_BOLD) -ne 0)) $true
 Check 'and is selected' ([T]::Next($tree, [IntPtr]::Zero, $TVGN_CARET) -eq $b) $true
@@ -240,9 +248,8 @@ Set-ItemProperty $TestKey -Name fFolderPane -Value 1 -Type DWord
 Set-ItemProperty $TestKey -Name FolderRoot -Value $Root -Type String
 Set-ItemProperty $TestKey -Name fFolderRootChosen -Value 1 -Type DWord
 Start-App (Join-Path $Other 'b.txt')
-$rootItem = [T]::Next($tree, [IntPtr]::Zero, $TVGN_ROOT)
 Wait-For { (Names $rootItem) -notmatch 'Loading' -and (Names $rootItem) -ne '' }
-Check 'a chosen root stays at its folder' ([T]::Text($tree, $p.Id, $rootItem)) 'root'
+Check 'a chosen root stays at its folder' (Names $rootItem) 'sub,file3.txt,file10.txt,made.txt'
 Check 'the outside file is not in the tree' (Item 'b.txt' $rootItem) ([IntPtr]::Zero)
 Check 'nothing in the chosen tree is bold' (Count-Bold $rootItem) 0
 Check 'the opened file still has its tab' (Title $main) 'b.txt - Notepad'

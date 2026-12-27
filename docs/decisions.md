@@ -1,0 +1,22 @@
+# Decisions
+
+One line each: decision | why. Newest at the bottom; add the date to new ones. If one is replaced, mark it "(replaced)".
+The first lines were taken from the repo on 2026-12-27.
+
+- (replaced) Plain Win32 and GDI, no Electron, WebView or XAML | instant start, single exe
+- No telemetry; the only network call is the optional update check, which never downloads | privacy
+- (replaced) Dark mode is the default | product choice
+- (replaced) Settings live in Notepad's own registry key | the real Windows Notepad is never touched
+- Markdown preview is read-only and loads no remote images | works offline
+- Document viewers use Windows components or small pure-Rust crates | no heavy runtimes
+- No formatting toolbar, Copilot or spell check | intentionally left out
+- 2026-12-27: Target Windows, macOS and Linux | replace the built-in Notepad on every desktop
+- 2026-12-27: UI code must be modular, so themes and UI can later be shared and synced with the other suite apps | one look across the suite
+- 2026-12-27: Own light UI layer (winit, softbuffer, cosmic-text, AccessKit) instead of GPUI; still no Electron or WebView. Win32 stays until it reaches parity | smallest download, one UI for three systems
+- 2026-12-27: Follow the Windows light/dark setting, dark if unknown; updates keep the mode they had | fits every desktop
+- 2026-12-27: Choices live in %APPDATA%\devDocs404\Notepad\settings.toml; window place, folders and recent files stay in the registry | the file is safe to edit, copy and sync
+- 2026-12-27: Theme files are a small part of TOML with our own reader (crates/suite-theme) | no dependency, errors name the line
+- 2026-12-27: Geist Mono is the font for new users; updates keep their font | one look across the suite
+- 2026-12-27: This is an independent project: the original author is credited only in the README and in LICENSE (MIT requires that line) | the app has changed completely
+- 2026-12-27: The new app is built beside the current one as `notepad-next`, with its own settings folder | nobody loses a session, and the Win32 app stays releasable
+- 2026-12-27: suite-theme is edited in design-system and copied to each app; one `suite/theme.toml` in the config folder colours all of them, with a switch in each app | one change recolours the suite

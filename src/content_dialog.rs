@@ -12,7 +12,6 @@ use std::cell::Cell;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
 use windows_sys::Win32::UI::Controls::{EM_SETMARGINS, EM_SETSEL, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -34,7 +33,6 @@ const ICON_GAP: i32 = 12;
 const BUTTON_H: i32 = 32;
 const BUTTON_GAP: i32 = 8;
 const BUTTON_PAD: i32 = 8;
-const BUTTON_RADIUS: i32 = 4;
 const INPUT_GAP: i32 = 8;
 const INPUT_H: i32 = 32;
 const INPUT_PAD: i32 = 11;
@@ -90,67 +88,30 @@ struct Colors {
     on_accent: COLORREF,
 }
 
-const DARK: Colors = Colors {
-    body: theme::rgb(43, 43, 43),
-    footer: theme::rgb(32, 32, 32),
-    divider: theme::rgb(29, 29, 29),
-    border: theme::rgb(61, 61, 61),
-    title: theme::rgb(255, 255, 255),
-    text: theme::rgb(240, 240, 240),
-    button: theme::rgb(45, 45, 45),
-    button_hover: theme::rgb(50, 50, 50),
-    button_pressed: theme::rgb(40, 40, 40),
-    button_border: theme::rgb(53, 53, 53),
-    button_text: theme::rgb(242, 242, 242),
-    button_text_pressed: theme::rgb(206, 206, 206),
-    input_rest: theme::rgb(55, 55, 55),
-    input_focus: theme::rgb(31, 31, 31),
-    input_border: theme::rgb(58, 58, 58),
-    input_bottom: theme::rgb(154, 154, 154),
-    focus_outer: theme::rgb(255, 255, 255),
-    focus_inner: theme::rgb(10, 10, 10),
-    on_accent: theme::rgb(0, 0, 0),
-};
-
-const LIGHT: Colors = Colors {
-    body: theme::rgb(255, 255, 255),
-    footer: theme::rgb(243, 243, 243),
-    divider: theme::rgb(229, 229, 229),
-    border: theme::rgb(202, 202, 202),
-    title: theme::rgb(26, 26, 26),
-    text: theme::rgb(26, 26, 26),
-    button: theme::rgb(251, 251, 251),
-    button_hover: theme::rgb(246, 246, 246),
-    button_pressed: theme::rgb(245, 245, 245),
-    button_border: theme::rgb(229, 229, 229),
-    button_text: theme::rgb(26, 26, 26),
-    button_text_pressed: theme::rgb(95, 95, 95),
-    input_rest: theme::rgb(251, 251, 251),
-    input_focus: theme::rgb(255, 255, 255),
-    input_border: theme::rgb(229, 229, 229),
-    input_bottom: theme::rgb(134, 134, 134),
-    focus_outer: theme::rgb(28, 28, 28),
-    focus_inner: theme::rgb(255, 255, 255),
-    on_accent: theme::rgb(255, 255, 255),
-};
-
-/// The accent the system uses for buttons: AccentPalette entry Light2 in dark
-/// mode, Dark1 in light mode (8 RGBA entries, Light3 first). Falls back to
-/// Windows 11's default blue.
-fn accent(dark: bool) -> COLORREF {
-    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent");
-    let name = wide("AccentPalette");
-    let mut buf = [0u8; 32];
-    let mut size = buf.len() as u32;
-    let ok = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_BINARY, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size)
-    } == 0
-        && size >= 32;
-    let i = if dark { 1 } else { 4 } * 4;
-    match (ok, dark) {
-        (true, _) => theme::rgb(buf[i], buf[i + 1], buf[i + 2]),
-        (false, true) => theme::rgb(96, 205, 255),
-        (false, false) => theme::rgb(0, 95, 184),
+impl Colors {
+    fn from_theme() -> Colors {
+        let p = theme::palette();
+        Colors {
+            body: p.surface,
+            footer: p.strip,
+            divider: p.line,
+            border: p.separator,
+            title: p.text,
+            text: p.text,
+            button: p.control,
+            button_hover: p.pressed,
+            button_pressed: p.surface,
+            button_border: p.separator,
+            button_text: p.text,
+            button_text_pressed: p.text_secondary,
+            input_rest: p.control,
+            input_focus: p.edit_bg,
+            input_border: p.separator,
+            input_bottom: p.text_inactive,
+            focus_outer: p.text,
+            focus_inner: p.strip,
+            on_accent: p.on_accent,
+        }
     }
 }
 
@@ -210,7 +171,7 @@ struct State {
     buttons: Vec<Button>,
     title_font: HFONT,
     text_font: HFONT,
-    colors: &'static Colors,
+    colors: Colors,
     accent: COLORREF,
     radius: i32,
     cancel: i32,
@@ -318,7 +279,6 @@ impl State {
         } else {
             std::ptr::null_mut()
         };
-        let dark = theme::is_dark();
         State {
             w,
             h: buttons_top + s(BUTTON_H) + s(PAD),
@@ -333,9 +293,9 @@ impl State {
             buttons,
             title_font,
             text_font,
-            colors: if dark { &DARK } else { &LIGHT },
-            accent: accent(dark),
-            radius: s(BUTTON_RADIUS),
+            colors: Colors::from_theme(),
+            accent: theme::palette().accent_fill,
+            radius: s(theme::palette().radius / 2),
             cancel: cancel_id(spec.buttons),
             own_border: Cell::new(false),
             edit: Cell::new(std::ptr::null_mut()),
@@ -662,7 +622,7 @@ pub fn show(owner: HWND, spec: &Spec) -> Answer {
 }
 
 unsafe fn paint(st: &State, hdc: HDC) {
-    let c = st.colors;
+    let c = &st.colors;
     let (w, h) = (st.w, st.h);
     theme::fill(hdc, &RECT { left: 0, top: 0, right: w, bottom: st.body_h }, c.body);
     theme::fill(hdc, &RECT { left: 0, top: st.body_h, right: w, bottom: st.body_h + 1 }, c.divider);

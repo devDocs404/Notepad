@@ -1,0 +1,419 @@
+//! Windows.
+
+use crate::print::{rows, Row, NO_ROOM};
+use crate::Print;
+use std::cell::Cell;
+use std::ffi::OsStr;
+use std::io::{Error, Result};
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::Shell::*;
+use windows_core::{implement, Ref, HRESULT, HSTRING, PCWSTR};
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_UNABLE_TO_MOVE_REPLACEMENT, HANDLE, HGLOBAL, HWND, RECT};
+use windows_sys::Win32::Globalization::{GetDateFormatW, GetTimeFormatW, DATE_SHORTDATE, LOCALE_USER_DEFAULT, TIME_NOSECONDS};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Networking::WinHttp::*;
+use windows_sys::Win32::Storage::FileSystem::{ReplaceFileW, REPLACEFILE_IGNORE_MERGE_ERRORS};
+use windows_sys::Win32::Storage::Xps::{AbortDoc, EndDoc, EndPage, StartDocW, StartPage, DOCINFOW};
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::UI::Controls::Dialogs::*;
+use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteW};
+use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL};
+
+fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain([0]).collect()
+}
+
+fn folder(var: &str, default: &str) -> PathBuf {
+    std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(default))
+}
+
+pub fn config_parent() -> PathBuf {
+    folder("APPDATA", r"AppData\Roaming")
+}
+
+pub fn data_parent() -> PathBuf {
+    folder("LOCALAPPDATA", r"AppData\Local")
+}
+
+/// COM for this thread while it lives. Harmless when the thread has it already.
+struct Com(bool);
+
+impl Com {
+    fn new() -> Com {
+        Com(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+pub fn open(target: &OsStr) -> Result<()> {
+    let _com = Com::new();
+    let r = unsafe { ShellExecuteW(null_mut(), null(), wide(target).as_ptr(), null(), null(), SW_SHOWNORMAL) };
+    if r as usize > 32 {
+        Ok(())
+    } else {
+        Err(Error::last_os_error())
+    }
+}
+
+pub fn reveal(path: &Path) -> Result<()> {
+    let _com = Com::new();
+    unsafe {
+        let item = ILCreateFromPathW(wide(path).as_ptr());
+        if item.is_null() {
+            return Err(Error::last_os_error());
+        }
+        let r = SHOpenFolderAndSelectItems(item, 0, null(), 0);
+        ILFree(item);
+        Ok(HRESULT(r).ok()?)
+    }
+}
+
+/// Stops the deletion of what doesn't fit into a recycle bin, or lies on a drive without one:
+/// Windows would delete that for good.
+#[implement(IFileOperationProgressSink)]
+struct OnlyRecycle;
+
+#[rustfmt::skip]
+impl IFileOperationProgressSink_Impl for OnlyRecycle_Impl {
+    fn PreDeleteItem(&self, flags: u32, _: Ref<IShellItem>) -> windows_core::Result<()> {
+        if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 != 0 { Ok(()) } else { Err(windows::Win32::Foundation::E_ABORT.into()) }
+    }
+    fn StartOperations(&self) -> windows_core::Result<()> { Ok(()) }
+    fn FinishOperations(&self, _: HRESULT) -> windows_core::Result<()> { Ok(()) }
+    fn PreRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> windows_core::Result<()> { Ok(()) }
+    fn PostRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> windows_core::Result<()> { Ok(()) }
+    fn PreMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> windows_core::Result<()> { Ok(()) }
+    fn PostMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> windows_core::Result<()> { Ok(()) }
+    fn PreCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> windows_core::Result<()> { Ok(()) }
+    fn PostCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> windows_core::Result<()> { Ok(()) }
+    fn PostDeleteItem(&self, _: u32, _: Ref<IShellItem>, _: HRESULT, _: Ref<IShellItem>) -> windows_core::Result<()> { Ok(()) }
+    fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> windows_core::Result<()> { Ok(()) }
+    fn PostNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Ref<IShellItem>) -> windows_core::Result<()> { Ok(()) }
+    fn UpdateProgress(&self, _: u32, _: u32) -> windows_core::Result<()> { Ok(()) }
+    fn ResetTimer(&self) -> windows_core::Result<()> { Ok(()) }
+    fn PauseTimer(&self) -> windows_core::Result<()> { Ok(()) }
+    fn ResumeTimer(&self) -> windows_core::Result<()> { Ok(()) }
+}
+
+pub fn trash(path: &Path) -> Result<()> {
+    let _com = Com::new();
+    unsafe {
+        let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+        op.SetOperationFlags(FOF_NO_UI | FOF_ALLOWUNDO | FOFX_EARLYFAILURE | FOFX_RECYCLEONDELETE)?;
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
+        let sink: IFileOperationProgressSink = OnlyRecycle.into();
+        op.DeleteItem(&item, &sink)?;
+        op.PerformOperations()?;
+        if op.GetAnyOperationsAborted()?.as_bool() || path.symlink_metadata().is_ok() {
+            return Err(Error::other("This can't be moved to the recycle bin."));
+        }
+    }
+    Ok(())
+}
+
+pub fn replace_file(new: &Path, target: &Path) -> Result<()> {
+    // The file itself, not a link to it.
+    let target = &if target.is_symlink() { target.canonicalize()? } else { target.to_path_buf() };
+    if unsafe { ReplaceFileW(wide(target).as_ptr(), wide(new).as_ptr(), null(), REPLACEFILE_IGNORE_MERGE_ERRORS, null(), null()) } != 0 {
+        return Ok(());
+    }
+    let e = Error::last_os_error();
+    // It can fail between its two steps, with the old file gone: then only the new name is missing.
+    if e.raw_os_error() == Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT as i32) && !target.exists() {
+        return std::fs::rename(new, target);
+    }
+    Err(e)
+}
+
+pub fn local_time() -> (u16, u8, u8, u8, u8) {
+    let t = unsafe {
+        let mut t = std::mem::zeroed();
+        GetLocalTime(&mut t);
+        t
+    };
+    (t.wYear, t.wMonth as u8, t.wDay as u8, t.wHour as u8, t.wMinute as u8)
+}
+
+pub fn time_date_text() -> String {
+    let (mut time, mut date) = ([0u16; 80], [0u16; 80]);
+    let (t, d) = unsafe {
+        (
+            GetTimeFormatW(LOCALE_USER_DEFAULT, TIME_NOSECONDS, null(), null(), time.as_mut_ptr(), 80),
+            GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, null(), null(), date.as_mut_ptr(), 80),
+        )
+    };
+    let text = |s: &[u16], n: i32| String::from_utf16_lossy(&s[..n.max(1) as usize - 1]);
+    format!("{} {}", text(&time, t), text(&date, d))
+}
+
+pub fn reduced_motion() -> bool {
+    let mut on = 1i32;
+    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) != 0 && on == 0 }
+}
+
+/// Closes a WinHTTP handle when dropped.
+struct Http(*mut core::ffi::c_void);
+
+impl Drop for Http {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { WinHttpCloseHandle(self.0) };
+        }
+    }
+}
+
+/// Status and body.
+pub fn https_get(host: &str, path: &str, agent: &str) -> std::result::Result<(u32, String), String> {
+    let fail = |what: &str| format!("{what} failed (error {}).", unsafe { GetLastError() });
+    unsafe {
+        let session = Http(WinHttpOpen(wide(agent).as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0));
+        if session.0.is_null() {
+            return Err(fail("Starting WinHTTP"));
+        }
+        WinHttpSetTimeouts(session.0, 5000, 5000, 10000, 10000);
+        let conn = Http(WinHttpConnect(session.0, wide(host).as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0));
+        if conn.0.is_null() {
+            return Err(fail("Connecting"));
+        }
+        let req = Http(WinHttpOpenRequest(conn.0, wide("GET").as_ptr(), wide(path).as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE));
+        if req.0.is_null() {
+            return Err(fail("Opening the request"));
+        }
+        WinHttpAddRequestHeaders(req.0, wide("Accept: application/vnd.github+json\r\n").as_ptr(), u32::MAX, WINHTTP_ADDREQ_FLAG_ADD);
+        if WinHttpSendRequest(req.0, null(), 0, null(), 0, 0, 0) == 0 || WinHttpReceiveResponse(req.0, null_mut()) == 0 {
+            return Err(fail("Reaching GitHub"));
+        }
+        let (mut status, mut size) = (0u32, 4u32);
+        WinHttpQueryHeaders(req.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, null(), (&raw mut status).cast(), &mut size, null_mut());
+        let mut body = Vec::new();
+        loop {
+            let (mut buf, mut got) = ([0u8; 8192], 0u32);
+            if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut got) == 0 {
+                return Err(fail("Reading the reply"));
+            }
+            if got == 0 || body.len() > 4 << 20 {
+                break;
+            }
+            body.extend_from_slice(&buf[..got as usize]);
+        }
+        Ok((status, String::from_utf8_lossy(&body).into_owned()))
+    }
+}
+
+// ---------------------------------------------------------------- printing
+
+thread_local! {
+    /// The printer and its settings from the last print dialog, for the next one.
+    static PRINTER: Cell<(HGLOBAL, HGLOBAL)> = const { Cell::new((null_mut(), null_mut())) };
+}
+
+pub fn print(parent: Option<&dyn crate::Parent>, p: &Print) -> std::result::Result<bool, String> {
+    let owner = match parent.and_then(|w| w.window_handle().ok()).map(|h| h.as_raw()) {
+        Some(raw_window_handle::RawWindowHandle::Win32(h)) => h.hwnd.get() as HWND,
+        _ => null_mut(),
+    };
+    unsafe {
+        let mut pd: PRINTDLGW = std::mem::zeroed();
+        pd.lStructSize = size_of::<PRINTDLGW>() as u32;
+        pd.hwndOwner = owner;
+        (pd.hDevMode, pd.hDevNames) = PRINTER.get();
+        pd.Flags = PD_RETURNDC | PD_NOPAGENUMS | PD_NOSELECTION | PD_USEDEVMODECOPIESANDCOLLATE;
+        let ok = PrintDlgW(&mut pd) != 0;
+        PRINTER.set((pd.hDevMode, pd.hDevNames));
+        if !ok {
+            return if CommDlgExtendedError() == 0 { Ok(false) } else { Err("No printer is available.".into()) };
+        }
+        if pd.hDC.is_null() {
+            return Err("Could not open the printer.".into());
+        }
+        let r = print_job(pd.hDC, p);
+        DeleteDC(pd.hDC);
+        r.map(|()| true)
+    }
+}
+
+unsafe fn print_job(hdc: HDC, p: &Print) -> std::result::Result<(), String> {
+    // The margins count from the edge of the paper, drawing from where the printer can print.
+    let caps = |what: u32| GetDeviceCaps(hdc, what as i32);
+    let [left, top, right, bottom] = p.margins_mm;
+    let dots = |mm: f32, dpi: u32| (mm / 25.4 * caps(dpi) as f32).round() as i32;
+    let (off_x, off_y) = (caps(PHYSICALOFFSETX), caps(PHYSICALOFFSETY));
+    let page = RECT {
+        left: (dots(left, LOGPIXELSX) - off_x).max(0),
+        top: (dots(top, LOGPIXELSY) - off_y).max(0),
+        right: (caps(PHYSICALWIDTH) - dots(right, LOGPIXELSX) - off_x).min(caps(HORZRES)),
+        bottom: (caps(PHYSICALHEIGHT) - dots(bottom, LOGPIXELSY) - off_y).min(caps(VERTRES)),
+    };
+    let pages = Pages::new(hdc, p, page)?;
+    let name = wide(p.title);
+    let mut doc: DOCINFOW = std::mem::zeroed();
+    doc.cbSize = size_of::<DOCINFOW>() as i32;
+    doc.lpszDocName = name.as_ptr();
+    if StartDocW(hdc, &doc) <= 0 {
+        return Err("Printing could not start.".into());
+    }
+    for n in 0..pages.count() {
+        if StartPage(hdc) <= 0 {
+            AbortDoc(hdc);
+            return Err("Printing failed.".into());
+        }
+        pages.draw(n);
+        if EndPage(hdc) <= 0 {
+            AbortDoc(hdc);
+            return Err("Printing failed.".into());
+        }
+    }
+    if EndDoc(hdc) <= 0 {
+        return Err("Printing failed.".into());
+    }
+    Ok(())
+}
+
+/// The text laid out for a device; that has the font selected while this lives.
+struct Pages<'a> {
+    hdc: HDC,
+    p: &'a Print<'a>,
+    /// The paper without the margins.
+    page: RECT,
+    /// Height of a line.
+    line: i32,
+    per_page: usize,
+    rows: Vec<Row>,
+    font: HFONT,
+    old: HGDIOBJ,
+    /// The font file, which may be one that only the app carries.
+    file: HANDLE,
+}
+
+impl<'a> Pages<'a> {
+    unsafe fn new(hdc: HDC, p: &'a Print, page: RECT) -> std::result::Result<Self, String> {
+        let mut fonts = 0u32;
+        let file = if p.font_data.is_empty() { null_mut() } else { AddFontMemResourceEx(p.font_data.as_ptr().cast(), p.font_data.len() as u32, null(), &raw mut fonts) };
+        let mut lf: LOGFONTW = std::mem::zeroed();
+        lf.lfHeight = -(p.points * GetDeviceCaps(hdc, LOGPIXELSY as i32) as f32 / 72.0).round() as i32;
+        lf.lfWeight = 400;
+        lf.lfCharSet = DEFAULT_CHARSET;
+        for (d, s) in lf.lfFaceName.iter_mut().zip(p.font.encode_utf16().take(31)) {
+            *d = s;
+        }
+        let font = CreateFontIndirectW(&lf);
+        let old = SelectObject(hdc, font);
+        SetBkMode(hdc, TRANSPARENT as i32);
+        let mut tm: TEXTMETRICW = std::mem::zeroed();
+        GetTextMetricsW(hdc, &mut tm);
+        let line = (tm.tmHeight + tm.tmExternalLeading).max(1);
+        // Two lines each for the title and the page number.
+        let per_page = (page.bottom - page.top) / line - 4;
+        let width = page.right - page.left;
+        let mut pages = Pages { hdc, p, page, line, per_page: per_page.max(1) as usize, rows: Vec::new(), font, old, file };
+        if per_page < 1 || width < tm.tmAveCharWidth {
+            return Err(NO_ROOM.into());
+        }
+        pages.rows = rows(p.text, width as f32, (8 * tm.tmAveCharWidth) as f32, p.wrap, |s| advances(hdc, s));
+        Ok(pages)
+    }
+
+    fn count(&self) -> usize {
+        self.rows.len().div_ceil(self.per_page).max(1)
+    }
+
+    unsafe fn draw(&self, n: usize) {
+        let centered = |text: &str, top: i32| {
+            let text: Vec<u16> = text.encode_utf16().collect();
+            let mut r = RECT { top, bottom: top + self.line, ..self.page };
+            DrawTextW(self.hdc, text.as_ptr(), text.len() as i32, &mut r, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        };
+        centered(self.p.title, self.page.top);
+        for (i, row) in self.rows.iter().skip(n * self.per_page).take(self.per_page).enumerate() {
+            for (x, piece) in row {
+                let text: Vec<u16> = self.p.text[piece.clone()].encode_utf16().collect();
+                TextOutW(self.hdc, self.page.left + *x as i32, self.page.top + self.line * (i as i32 + 2), text.as_ptr(), text.len() as i32);
+            }
+        }
+        centered(&format!("Page {}", n + 1), self.page.bottom - self.line);
+    }
+}
+
+impl Drop for Pages<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.hdc, self.old);
+            DeleteObject(self.font);
+            if !self.file.is_null() {
+                RemoveFontMemResourceEx(self.file);
+            }
+        }
+    }
+}
+
+/// The width of each character in the selected font.
+unsafe fn advances(hdc: HDC, s: &str) -> Vec<f32> {
+    let mut out = Vec::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    // The function takes 8192 units at most.
+    for part in chars.chunks(4096) {
+        let units: Vec<u16> = part.iter().collect::<String>().encode_utf16().collect();
+        let mut ends = vec![0i32; units.len()];
+        let mut size = std::mem::zeroed();
+        GetTextExtentExPointW(hdc, units.as_ptr(), units.len() as i32, 0, null_mut(), ends.as_mut_ptr(), &mut size);
+        let (mut unit, mut before) = (0, 0);
+        for c in part {
+            unit += c.len_utf16();
+            out.push((ends[unit - 1] - before) as f32);
+            before = ends[unit - 1];
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Draws a page into a picture, as a printer isn't always there.
+    #[test]
+    fn pages_stay_within_the_margins() {
+        let font: &[u8] = include_bytes!("../../../vendor/suite-tokens/fonts/GeistMono.ttf");
+        let text = "Hello, wörld\tПривет 漢字 🙂 e\u{301}\nשלום עולם\n".to_string() + &"A line that is long enough to go over the right margin of the page, twice even. ".repeat(3) + "\n" + &"row\n".repeat(120);
+        let p = Print { title: "Notes – été.txt", text: &text, font: "Geist Mono", font_data: font, points: 11.0, margins_mm: [0.0; 4], wrap: true };
+        let (w, h) = (794, 1123);
+        let page = RECT { left: 80, top: 100, right: w - 80, bottom: h - 100 };
+        unsafe {
+            let hdc = CreateCompatibleDC(null_mut());
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: h, biPlanes: 1, biBitCount: 32, ..info.bmiHeader };
+            let mut bits = null_mut();
+            let bmp = CreateDIBSection(hdc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            let old = SelectObject(hdc, bmp);
+            PatBlt(hdc, 0, 0, w, h, WHITENESS);
+            let pages = Pages::new(hdc, &p, page).unwrap();
+            assert_eq!(pages.count(), 126usize.div_ceil(pages.per_page));
+            pages.draw(0);
+            drop(pages);
+            GdiFlush();
+            let pixels = std::slice::from_raw_parts(bits.cast::<[u8; 4]>(), (w * h) as usize);
+            if let Some(to) = std::env::var_os("SUITE_TEST_BMP") {
+                let mut file = b"BM".to_vec();
+                file.extend([54 + pixels.len() as u32 * 4, 0, 54, 40, w as u32, h as u32, 32 << 16 | 1, 0, 0, 0, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()));
+                file.extend(pixels.as_flattened());
+                std::fs::write(to, file).unwrap(); // to look at it
+            }
+            let ink: Vec<i32> = (0..w * h).filter(|&i| pixels[i as usize][0] < 128).collect();
+            assert!(ink.len() > 2000);
+            assert!(ink.iter().all(|i| (page.left - 2..page.right + 2).contains(&(i % w)) && (page.top..page.bottom).contains(&(h - 1 - i / w))));
+            SelectObject(hdc, old);
+            DeleteObject(bmp);
+            DeleteDC(hdc);
+        }
+    }
+}

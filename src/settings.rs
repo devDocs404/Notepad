@@ -1,8 +1,18 @@
-//! Persistent settings. Same value names Windows 10 Notepad keeps under
-//! HKCU\Software\Microsoft\Notepad, but in our own key so the real Notepad
-//! is never touched.
+//! Persistent settings, in two places:
+//! - What the user chooses (theme, font, view options) is in settings.toml, a
+//!   text file that can be edited, copied and synced. Saving changes only the
+//!   lines whose values changed in this window, so comments, edits made
+//!   meanwhile and other windows' changes stay.
+//! - What this PC remembers (window place, open folder, last search, recent
+//!   files) stays in our own registry key.
+//!
+//! Before settings.toml there was only the registry. While there is no file,
+//! the choices are read from there, so an update keeps them.
 
 use crate::wide;
+use std::path::PathBuf;
+use suite_theme::conf::{self, Value};
+use suite_theme::{DARK_ID, LIGHT_ID};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE,
     REG_DWORD, REG_MULTI_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -27,15 +37,57 @@ fn root_kind(chosen: Option<i32>) -> RootKind {
     if chosen.unwrap_or(0) == 0 { RootKind::Automatic } else { RootKind::Chosen }
 }
 
-/// Test hook: NOTEPAD_KEY (or RENOTEPAD_KEY) replaces the key, so the UI tests
+/// Test hook: NOTEPAD_KEY replaces the key, so the UI tests
 /// never touch the real settings or recent files.
 fn key_path() -> String {
     std::env::var("NOTEPAD_KEY")
-        .or_else(|_| std::env::var("RENOTEPAD_KEY"))
         .unwrap_or_else(|_| KEY.to_string())
 }
 
+/// The folder of settings.toml and `themes\`. Test hook: NOTEPAD_CONFIG_DIR.
+/// With only a test key set, a temp folder, so a test never meets the real one.
+pub fn config_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("NOTEPAD_CONFIG_DIR") {
+        return PathBuf::from(dir);
+    }
+    let test = std::env::var_os("NOTEPAD_KEY").is_some();
+    match std::env::var_os("APPDATA") {
+        Some(roaming) if !test => PathBuf::from(roaming).join("devDocs404").join("Notepad"),
+        _ => std::env::temp_dir().join("notepad-test-config"),
+    }
+}
+
+/// Light or dark: as Windows says, or always one of them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ModePref {
+    System,
+    Dark,
+    Light,
+}
+
+impl ModePref {
+    fn name(self) -> &'static str {
+        match self {
+            ModePref::System => "system",
+            ModePref::Dark => "dark",
+            ModePref::Light => "light",
+        }
+    }
+}
+
+/// (section, name, value) of one line in settings.toml.
+type Pref = (&'static str, &'static str, Value);
+
+const FILE_HEADER: &str = "# Notepad settings. Theme changes apply when you save this file, the rest at the next start.\n";
+
 pub struct Settings {
+    /// The choices as the file has them, as far as this window knows. Empty
+    /// when there is no file yet, so the first save writes them all.
+    saved: Vec<Pref>,
+    pub mode: ModePref,
+    /// The theme for each mode: a built-in id or a file in `themes\`.
+    pub dark_theme: String,
+    pub light_theme: String,
     pub face: String,
     /// Tenths of a point, like ChooseFont's iPointSize.
     pub point_size: i32,
@@ -44,7 +96,6 @@ pub struct Settings {
     pub charset: u8,
     pub wrap: bool,
     pub status_bar: bool,
-    pub dark: bool,
     /// Ask GitHub for a newer release at startup.
     pub check_updates: bool,
     /// Format a minified `.json` file when it opens.
@@ -80,14 +131,17 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            face: "Consolas".into(),
+            saved: Vec::new(),
+            mode: ModePref::System,
+            dark_theme: DARK_ID.into(),
+            light_theme: LIGHT_ID.into(),
+            face: suite_theme::font::MONO.into(),
             point_size: 110,
             weight: 400,
             italic: false,
             charset: 1, // DEFAULT_CHARSET
             wrap: false,
             status_bar: true,
-            dark: true,
             check_updates: true,
             format_json: true,
             syntax: true,
@@ -109,6 +163,23 @@ impl Default for Settings {
             md_split_permille: 500,
         }
     }
+}
+
+const FILE: &str = "settings.toml";
+
+/// settings.toml's text; Ok(None) when there is no file.
+fn read_file() -> std::io::Result<Option<String>> {
+    match std::fs::read(config_dir().join(FILE)) {
+        Ok(b) => Ok(Some(String::from_utf8_lossy(&b).into_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The lines of a file that are settings we know. Others stay in the file untouched.
+fn file_prefs(text: &str) -> Vec<Pref> {
+    let known = Settings::default().prefs();
+    conf::parse(text).0.into_iter().filter_map(|e| known.iter().find(|k| k.0 == e.section && k.1 == e.key).map(|k| (k.0, k.1, e.value))).collect()
 }
 
 struct Key(HKEY);
@@ -192,6 +263,106 @@ impl Drop for Key {
 
 impl Settings {
     pub fn load() -> Settings {
+        let mut s = Settings::from_registry();
+        if let Some(text) = read_file().unwrap_or_default() {
+            // The file has the last word. A line it lacks means the default, not
+            // the registry's old value.
+            s.set_prefs(&Settings::default().prefs());
+            s.set_prefs(&file_prefs(&text));
+            s.saved = s.prefs();
+        }
+        s
+    }
+
+    /// The choices, in the order the file lists them.
+    fn prefs(&self) -> Vec<Pref> {
+        let text = |s: &str| Value::Str(s.into());
+        let size = if self.point_size % 10 == 0 { Value::Int(self.point_size as i64 / 10) } else { Value::Float(self.point_size as f64 / 10.0) };
+        vec![
+            ("", "word_wrap", Value::Bool(self.wrap)),
+            ("", "status_bar", Value::Bool(self.status_bar)),
+            ("", "line_numbers", Value::Bool(self.line_numbers)),
+            ("", "syntax_colors", Value::Bool(self.syntax)),
+            ("", "format_json", Value::Bool(self.format_json)),
+            ("", "show_hidden_files", Value::Bool(self.show_hidden)),
+            ("", "restore_session", Value::Bool(self.restore_session)),
+            ("", "check_updates", Value::Bool(self.check_updates)),
+            ("appearance", "mode", text(self.mode.name())),
+            ("appearance", "dark_theme", text(&self.dark_theme)),
+            ("appearance", "light_theme", text(&self.light_theme)),
+            ("font", "face", text(&self.face)),
+            ("font", "size", size),
+            ("font", "weight", Value::Int(self.weight as i64)),
+            ("font", "italic", Value::Bool(self.italic)),
+            ("font", "charset", Value::Int(self.charset as i64)),
+        ]
+    }
+
+    /// Take over values. One of the wrong kind or out of range changes nothing.
+    fn set_prefs(&mut self, prefs: &[Pref]) {
+        for (_, name, value) in prefs {
+            match (*name, value) {
+                ("word_wrap", Value::Bool(b)) => self.wrap = *b,
+                ("status_bar", Value::Bool(b)) => self.status_bar = *b,
+                ("line_numbers", Value::Bool(b)) => self.line_numbers = *b,
+                ("syntax_colors", Value::Bool(b)) => self.syntax = *b,
+                ("format_json", Value::Bool(b)) => self.format_json = *b,
+                ("show_hidden_files", Value::Bool(b)) => self.show_hidden = *b,
+                ("restore_session", Value::Bool(b)) => self.restore_session = *b,
+                ("check_updates", Value::Bool(b)) => self.check_updates = *b,
+                ("mode", Value::Str(s)) => {
+                    if let Some(m) = [ModePref::System, ModePref::Dark, ModePref::Light].into_iter().find(|m| m.name() == s) {
+                        self.mode = m;
+                    }
+                }
+                ("dark_theme", Value::Str(s)) if !s.is_empty() => self.dark_theme = s.clone(),
+                ("light_theme", Value::Str(s)) if !s.is_empty() => self.light_theme = s.clone(),
+                ("face", Value::Str(s)) if !s.is_empty() => self.face = s.clone(),
+                ("size", Value::Int(n)) if (1..=720).contains(n) => self.point_size = *n as i32 * 10,
+                ("size", Value::Float(n)) if (1.0..=720.0).contains(n) => self.point_size = (n * 10.0).round() as i32,
+                ("weight", Value::Int(n)) if (1..=1000).contains(n) => self.weight = *n as i32,
+                ("italic", Value::Bool(b)) => self.italic = *b,
+                ("charset", Value::Int(n)) if (0..=255).contains(n) => self.charset = *n as u8,
+                _ => {}
+            }
+        }
+    }
+
+    /// settings.toml changed on disk: take its appearance values that differ
+    /// from what this window last knew. The rest applies at the next start.
+    pub fn reload_appearance(&mut self) {
+        let Ok(Some(text)) = read_file() else { return };
+        let mut on_disk = Settings::default();
+        on_disk.set_prefs(&file_prefs(&text));
+        for new in on_disk.prefs().into_iter().filter(|p| p.0 == "appearance") {
+            if !self.saved.contains(&new) {
+                self.set_prefs(std::slice::from_ref(&new));
+                self.saved.retain(|p| (p.0, p.1) != (new.0, new.1));
+                self.saved.push(new);
+            }
+        }
+    }
+
+    /// Write the choices that changed in this window to settings.toml.
+    pub fn save_choices(&mut self) {
+        // A file that is there but cannot be read is left alone.
+        let Ok(old) = read_file() else { return };
+        let mut text = old.clone().unwrap_or_else(|| FILE_HEADER.into());
+        let now = self.prefs();
+        for p in &now {
+            if old.is_none() || !self.saved.contains(p) {
+                text = conf::set(&text, p.0, p.1, &p.2);
+            }
+        }
+        let dir = config_dir();
+        let written = old.as_deref() == Some(text.as_str()) || std::fs::create_dir_all(&dir).and_then(|_| crate::session::write_atomic(&dir.join(FILE), text.as_bytes())).is_ok();
+        if written {
+            self.saved = now;
+        }
+    }
+
+    /// The registry's values: this PC's state, and the choices from before settings.toml.
+    fn from_registry() -> Settings {
         let mut s = Settings::default();
         let Some(k) = Key::open(false) else { return s };
         let flag = |name: &str, def: bool| k.dword(name).map_or(def, |v| v != 0);
@@ -204,7 +375,11 @@ impl Settings {
         s.charset = k.dword("lfCharSet").map_or(s.charset, |v| v as u8);
         s.wrap = flag("fWrap", s.wrap);
         s.status_bar = flag("StatusBar", s.status_bar);
-        s.dark = flag("fDarkMode", s.dark);
+        s.mode = match k.dword("fDarkMode") {
+            None => s.mode,
+            Some(0) => ModePref::Light,
+            Some(_) => ModePref::Dark,
+        };
         s.check_updates = flag("fCheckUpdates", s.check_updates);
         s.format_json = flag("fFormatJson", s.format_json);
         s.syntax = flag("fSyntaxColors", s.syntax);
@@ -237,20 +412,10 @@ impl Settings {
         s
     }
 
-    pub fn save(&self) {
+    /// Save everything: the choices to the file, this PC's state to the registry.
+    pub fn save(&mut self) {
+        self.save_choices();
         let Some(k) = Key::open(true) else { return };
-        k.set_string("lfFaceName", &self.face);
-        k.set_dword("iPointSize", self.point_size);
-        k.set_dword("lfWeight", self.weight);
-        k.set_dword("lfItalic", self.italic as i32);
-        k.set_dword("lfCharSet", self.charset as i32);
-        k.set_dword("fWrap", self.wrap as i32);
-        k.set_dword("StatusBar", self.status_bar as i32);
-        k.set_dword("fDarkMode", self.dark as i32);
-        k.set_dword("fCheckUpdates", self.check_updates as i32);
-        k.set_dword("fFormatJson", self.format_json as i32);
-        k.set_dword("fSyntaxColors", self.syntax as i32);
-        k.set_dword("fLineNumbers", self.line_numbers as i32);
         k.set_dword("fMatchCase", self.match_case as i32);
         k.set_dword("fWrapAround", self.wrap_around as i32);
         k.set_dword("fReverse", self.search_up as i32);
@@ -270,8 +435,6 @@ impl Settings {
         k.set_dword("iFolderPaneWidth", self.folder_width);
         k.set_string("FolderRoot", self.folder_root.as_deref().unwrap_or(""));
         k.set_dword("fFolderRootChosen", (self.folder_root_kind == RootKind::Chosen) as i32);
-        k.set_dword("fShowHidden", self.show_hidden as i32);
-        k.set_dword("fRestoreSession", self.restore_session as i32);
         k.set_dword("iMdSplitRatio", self.md_split_permille);
     }
 }
@@ -345,6 +508,23 @@ mod tests {
         assert_eq!(got.len(), RECENT_MAX);
         assert_eq!(got[0], r"C:\new.txt");
         assert_eq!(got[1], r"C:\0.txt");
+    }
+
+    #[test]
+    fn choices_survive_a_round_trip_through_the_file() {
+        let a = Settings { mode: ModePref::Light, dark_theme: "harbour".into(), face: "Cascadia Code".into(), point_size: 105, wrap: true, ..Default::default() };
+        let text = a.prefs().iter().fold(String::new(), |t, p| conf::set(&t, p.0, p.1, &p.2));
+        assert!(text.contains("size = 10.5"), "{text}");
+        let mut b = Settings::default();
+        b.set_prefs(&file_prefs(&text));
+        assert_eq!(a.prefs(), b.prefs());
+    }
+
+    #[test]
+    fn bad_values_in_the_file_change_nothing() {
+        let mut s = Settings::default();
+        s.set_prefs(&file_prefs("word_wrap = 3\nunknown = 1\n[appearance]\nmode = \"sepia\"\n[font]\nsize = 9999\nface = \"\"\ncharset = 300\n"));
+        assert_eq!(s.prefs(), Settings::default().prefs());
     }
 
     #[test]

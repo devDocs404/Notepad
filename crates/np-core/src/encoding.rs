@@ -1,9 +1,7 @@
 //! File encodings, detected and written the way Windows 10 Notepad does it.
 //! See docs/WIN10-NOTEPAD-SPEC.md § Encoding detection.
 
-use windows_sys::Win32::Globalization::{
-    IsTextUnicode, MultiByteToWideChar, WideCharToMultiByte, CP_ACP, CP_UTF8, IS_TEXT_UNICODE_STATISTICS,
-};
+use crate::sys;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encoding {
@@ -58,7 +56,7 @@ pub fn detect(bytes: &[u8]) -> Encoding {
     if bytes.is_empty() {
         return Encoding::Utf8;
     }
-    if is_text_unicode(bytes) {
+    if sys::is_utf16(bytes) {
         return Encoding::Utf16Le;
     }
     if std::str::from_utf8(bytes).is_ok() {
@@ -68,22 +66,13 @@ pub fn detect(bytes: &[u8]) -> Encoding {
     }
 }
 
-fn is_text_unicode(bytes: &[u8]) -> bool {
-    let len = bytes.len().min(i32::MAX as usize) as i32;
-    let mut result: u32 = u32::MAX; // ask for every test, as Notepad does
-    let hit = unsafe { IsTextUnicode(bytes.as_ptr().cast(), len, &mut result) } != 0;
-    hit && !(result == IS_TEXT_UNICODE_STATISTICS && len < 100)
-}
-
 /// Bytes -> UTF-16 text for the edit control. BOMs are stripped.
 pub fn decode(bytes: &[u8], enc: Encoding) -> Vec<u16> {
     match enc {
         Encoding::Utf8Bom | Encoding::Utf8 => {
             let b = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
             match std::str::from_utf8(b) {
-                // Valid UTF-8 has one meaning, so the system converter gives the same
-                // units, about 5x faster than encode_utf16 on a 5 MB file.
-                Ok(_) => multi_to_wide(CP_UTF8, b),
+                Ok(s) => sys::utf8_to_wide(s),
                 Err(_) => String::from_utf8_lossy(b).encode_utf16().collect(),
             }
         }
@@ -98,12 +87,13 @@ pub fn decode(bytes: &[u8], enc: Encoding) -> Vec<u16> {
             }
             units
         }
-        Encoding::Ansi => ansi_to_wide(bytes),
+        Encoding::Ansi => sys::ansi_to_wide(bytes),
     }
 }
 
 /// Text -> bytes on disk. `Err(())` means ANSI cannot represent every character
 /// (the caller warns before writing, like Notepad).
+#[allow(clippy::result_unit_err)] // there is only this one way to fail
 pub fn encode(text: &[u16], enc: Encoding, allow_lossy: bool) -> Result<Vec<u8>, ()> {
     Ok(match enc {
         Encoding::Utf8 => String::from_utf16_lossy(text).into_bytes(),
@@ -115,42 +105,13 @@ pub fn encode(text: &[u16], enc: Encoding, allow_lossy: bool) -> Result<Vec<u8>,
         Encoding::Utf16Le => std::iter::once(0xFEFFu16).chain(text.iter().copied()).flat_map(u16::to_le_bytes).collect(),
         Encoding::Utf16Be => std::iter::once(0xFEFFu16).chain(text.iter().copied()).flat_map(u16::to_be_bytes).collect(),
         Encoding::Ansi => {
-            let (bytes, lossy) = wide_to_ansi(text);
+            let (bytes, lossy) = sys::wide_to_ansi(text);
             if lossy && !allow_lossy {
                 return Err(());
             }
             bytes
         }
     })
-}
-
-fn ansi_to_wide(bytes: &[u8]) -> Vec<u16> {
-    multi_to_wide(CP_ACP, bytes)
-}
-
-fn multi_to_wide(cp: u32, bytes: &[u8]) -> Vec<u16> {
-    if bytes.is_empty() {
-        return Vec::new();
-    }
-    unsafe {
-        let n = MultiByteToWideChar(cp, 0, bytes.as_ptr(), bytes.len() as i32, std::ptr::null_mut(), 0);
-        let mut out = vec![0u16; n.max(0) as usize];
-        MultiByteToWideChar(cp, 0, bytes.as_ptr(), bytes.len() as i32, out.as_mut_ptr(), n);
-        out
-    }
-}
-
-fn wide_to_ansi(text: &[u16]) -> (Vec<u8>, bool) {
-    if text.is_empty() {
-        return (Vec::new(), false);
-    }
-    unsafe {
-        let mut used_default: i32 = 0;
-        let n = WideCharToMultiByte(CP_ACP, 0, text.as_ptr(), text.len() as i32, std::ptr::null_mut(), 0, std::ptr::null(), &mut used_default);
-        let mut out = vec![0u8; n.max(0) as usize];
-        WideCharToMultiByte(CP_ACP, 0, text.as_ptr(), text.len() as i32, out.as_mut_ptr(), n, std::ptr::null(), &mut used_default);
-        (out, used_default != 0)
-    }
 }
 
 #[cfg(test)]

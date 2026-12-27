@@ -1,5 +1,5 @@
-//! Notepad by devDocs404 (based on RE:Notepad by Nikko Gonzales): Windows 10 Notepad,
-//! reverse-engineered and rebuilt in Rust, with the Windows 11 look. Dark by default.
+//! Notepad by devDocs404: a fast text editor and document viewer with the classic
+//! Notepad behaviour and the Windows 11 look.
 #![windows_subsystem = "windows"]
 // A big array in a window procedure is reserved on every (re-entrant) call; one
 // 64 KB buffer in wnd_proc turned a short recursion into a stack overflow.
@@ -11,36 +11,29 @@ mod chrome;
 mod content_dialog;
 mod dialogs;
 mod docx_view;
-mod encoding;
 mod explorer;
 mod filedlg;
-mod frontmatter;
 mod gate;
 mod gutter;
-mod highlight;
 mod image_view;
-mod json;
 mod jumplist;
-mod lines;
-mod markdown;
-mod mdhtml;
 mod pdf_view;
 #[cfg(test)]
 mod perf;
-#[cfg(test)]
-mod invariants;
 mod preview;
 mod print;
 mod quick_open;
 mod session;
 mod settings;
 mod status;
-mod syntax;
 mod table_view;
 mod text;
 mod theme;
-mod undo;
+mod themes;
 mod update;
+
+// Window-free code, named here so the modules find it as crate::lines and so on.
+use np_core::{encoding, json, lines, markdown, syntax, undo};
 
 use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::System::Environment::GetCommandLineW;

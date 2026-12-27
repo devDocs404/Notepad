@@ -20,7 +20,6 @@ const TAB_TOP: i32 = 11;
 const TAB_LEFT: i32 = 48;
 const TAB_MAX_W: i32 = 240;
 const TAB_MIN_W: i32 = 100;
-const TAB_RADIUS: i32 = 8;
 const TAB_PAD: i32 = 10;
 const ICON: i32 = 16;
 const ICON_X: i32 = 16;
@@ -384,7 +383,7 @@ impl Chrome {
             self.paint_tabs(mem, l, tabs, active, p);
 
             if self.hover == Hit::NewTab {
-                theme::round_rect(mem, l.new_tab, self.s(4), false, p.tab_hover, p.strip);
+                theme::round_rect(mem, l.new_tab, self.s(p.radius / 2), false, p.tab_hover, p.strip);
             }
             glyph(mem, self.glyph_12, GLYPH_ADD, &l.new_tab, p.text);
 
@@ -404,10 +403,10 @@ impl Chrome {
 
             for (i, r) in l.menus.iter().enumerate() {
                 let bg = if self.open_menu == Some(i) {
-                    theme::round_rect(mem, *r, self.s(4), false, p.pressed, p.surface);
+                    theme::round_rect(mem, *r, self.s(p.radius / 2), false, p.pressed, p.surface);
                     p.pressed
                 } else if self.hover == Hit::Menu(i) {
-                    theme::round_rect(mem, *r, self.s(4), false, p.hover, p.surface);
+                    theme::round_rect(mem, *r, self.s(p.radius / 2), false, p.hover, p.surface);
                     p.hover
                 } else {
                     p.surface
@@ -428,36 +427,36 @@ impl Chrome {
 
             if let (Some(r), Some(on)) = (l.pane, self.pane) {
                 if self.pressed == Hit::Pane {
-                    theme::round_rect(mem, r, self.s(4), false, p.pressed, p.surface);
+                    theme::round_rect(mem, r, self.s(p.radius / 2), false, p.pressed, p.surface);
                 } else if self.hover == Hit::Pane {
-                    theme::round_rect(mem, r, self.s(4), false, p.hover, p.surface);
+                    theme::round_rect(mem, r, self.s(p.radius / 2), false, p.hover, p.surface);
                 }
                 glyph(mem, self.glyph_16, if on { GLYPH_CLOSE_PANE } else { GLYPH_OPEN_PANE }, &r, p.text);
             }
 
             if let (Some(r), Some(on)) = (l.line_numbers, self.line_numbers) {
                 if self.pressed == Hit::LineNumbers {
-                    theme::round_rect(mem, r, self.s(4), false, p.pressed, p.surface);
+                    theme::round_rect(mem, r, self.s(p.radius / 2), false, p.pressed, p.surface);
                 } else if self.hover == Hit::LineNumbers || on {
-                    theme::round_rect(mem, r, self.s(4), false, p.hover, p.surface);
+                    theme::round_rect(mem, r, self.s(p.radius / 2), false, p.hover, p.surface);
                 }
                 glyph(mem, self.glyph_16, GLYPH_LINE_NUMBERS, &r, if on { p.accent } else { p.text });
             }
 
             if let (Some(r), Some(on)) = (l.split_preview, self.split_preview) {
                 if self.pressed == Hit::SplitPreview {
-                    theme::round_rect(mem, r, self.s(4), false, p.pressed, p.surface);
+                    theme::round_rect(mem, r, self.s(p.radius / 2), false, p.pressed, p.surface);
                 } else if self.hover == Hit::SplitPreview || on {
-                    theme::round_rect(mem, r, self.s(4), false, p.hover, p.surface);
+                    theme::round_rect(mem, r, self.s(p.radius / 2), false, p.hover, p.surface);
                 }
                 glyph(mem, self.glyph_16, GLYPH_SPLIT_PREVIEW, &r, if on { p.accent } else { p.text });
             }
 
             if let (Some(r), Some(mode)) = (l.preview, self.preview) {
                 if self.pressed == Hit::Preview {
-                    theme::round_rect(mem, r, self.s(4), false, p.pressed, p.surface);
+                    theme::round_rect(mem, r, self.s(p.radius / 2), false, p.pressed, p.surface);
                 } else if self.hover == Hit::Preview {
-                    theme::round_rect(mem, r, self.s(4), false, p.hover, p.surface);
+                    theme::round_rect(mem, r, self.s(p.radius / 2), false, p.hover, p.surface);
                 }
                 let icon = rect(r.left + self.s(PREVIEW_PAD), r.top, r.left + self.s(PREVIEW_PAD) + self.s(ICON), r.bottom);
                 let g = match mode {
@@ -473,10 +472,10 @@ impl Chrome {
             }
             if let Some(r) = l.default_btn {
                 let fg = if self.pressed == Hit::DefaultApp {
-                    theme::round_rect(mem, r, self.s(4), false, p.pressed, p.surface);
+                    theme::round_rect(mem, r, self.s(p.radius / 2), false, p.pressed, p.surface);
                     p.text
                 } else if self.hover == Hit::DefaultApp {
-                    theme::round_rect(mem, r, self.s(4), false, p.hover, p.surface);
+                    theme::round_rect(mem, r, self.s(p.radius / 2), false, p.hover, p.surface);
                     p.text
                 } else {
                     p.text_inactive
@@ -544,9 +543,9 @@ impl Chrome {
                     continue;
                 }
                 if pressed == Some(btn) {
-                    theme::round_rect(mem, r, self.s(4), false, p.pressed, p.surface);
+                    theme::round_rect(mem, r, self.s(p.radius / 2), false, p.pressed, p.surface);
                 } else if hover == Some(btn) {
-                    theme::round_rect(mem, r, self.s(4), false, p.hover, p.surface);
+                    theme::round_rect(mem, r, self.s(p.radius / 2), false, p.hover, p.surface);
                 }
                 let g = match btn {
                     PaneHeaderBtn::NewFile => GLYPH_NEW_FILE,
@@ -574,15 +573,15 @@ impl Chrome {
             let is_active = i == active;
             let hovered = hovered_tab == Some(i);
             let bg = if is_active {
-                theme::round_rect(hdc, r, self.s(TAB_RADIUS), true, p.surface, p.strip);
-                let inset = self.s(suite_tokens::ink_tab::INSET as i32);
-                let thick = self.s(suite_tokens::ink_tab::THICKNESS as i32).max(2);
+                theme::round_rect(hdc, r, self.s(p.radius), true, p.surface, p.strip);
+                let inset = self.s(suite_theme::ink_tab::INSET as i32);
+                let thick = self.s(suite_theme::ink_tab::THICKNESS as i32).max(2);
                 let ink_rc = rect(r.left + inset, r.bottom - thick, r.right - inset, r.bottom);
                 theme::fill(hdc, &ink_rc, p.accent);
                 p.surface
             } else if hovered {
                 let hr = rect(r.left + self.s(2), r.top + self.s(2), r.right - self.s(2), r.bottom - self.s(4));
-                theme::round_rect(hdc, hr, self.s(6), false, p.tab_hover, p.strip);
+                theme::round_rect(hdc, hr, self.s(p.radius * 3 / 4), false, p.tab_hover, p.strip);
                 p.tab_hover
             } else {
                 // Thin divider between two resting tabs.
@@ -604,7 +603,7 @@ impl Chrome {
             } else if is_active || hovered {
                 if self.hover == Hit::TabClose(i) {
                     let cr = rect(close.left + self.s(2), close.top + self.s(2), close.right - self.s(2), close.bottom - self.s(2));
-                    theme::round_rect(hdc, cr, self.s(4), false, p.hover, bg);
+                    theme::round_rect(hdc, cr, self.s(p.radius / 2), false, p.hover, bg);
                 }
                 glyph(hdc, self.glyph_10, GLYPH_CLOSE, &close, fg);
             }

@@ -3,7 +3,7 @@
 <!-- Newest on top. Format: `YYYY-MM-DD — version: what changed`. -->
 
 - 2026-12-16 — 0.16.0:
-  - **Notepad rebrand & icon kit**: renamed application, binary, installer, manifests, file associations, and jump lists from `RENotepad` to `Notepad` with a new `Notepad.ico` icon kit.
+  - **Notepad rebrand & icon kit**: application, binary, installer, manifests, file associations, and jump lists are now named `Notepad`, with a new `Notepad.ico` icon kit.
   - **Session restore**: automatic workspace, tab, cursor, and unsaved buffer persistence across launches.
   - **Split preview**: side-by-side live Markdown preview alongside the editor pane.
   - **Unified suite design system**: integrated `suite-tokens` palette tokens, ochre active-tab ink accent, and embedded `Geist` / `GeistMono` UI typography in dark and light modes.
@@ -19,7 +19,7 @@
     - **Virtual Table viewer (`.csv`, `.tsv`)**: native Win32 virtual `SysListView32` (`LVS_OWNERDATA`) with delimiter auto-detection (`,`, `;`, tab), right-aligned numeric columns, dark/light custom-drawn headers & alternating rows, DPI scaling, and live **Table ↔ Raw text** toggle.
     - **RTF viewer (`.rtf`)**: native RichEdit streaming (`EM_STREAMIN` / `SF_RTF`) with live **Preview ↔ Raw text** toggle.
     - **Spreadsheets (`.xlsx`, `.xls`, `.xlsb`, `.ods`)**: pure-Rust `calamine` feeding the virtual `SysListView32` table viewer with a compact themed bottom sheet-switcher bar.
-    - **Word (`.docx`)**: pure-Rust `docx-lite` streaming headings, bold/italic/underline runs, lists, and tables directly into RE:Notepad's existing RichEdit preview.
+    - **Word (`.docx`)**: pure-Rust `docx-lite` streaming headings, bold/italic/underline runs, lists, and tables directly into Notepad's existing RichEdit preview.
     - **ZIP Archive Peek (`.zip`)**: pure-Rust `zip` listing archive entries (name/path, uncompressed size, compressed size, ratio, modified date) in the virtual `SysListView32` table viewer.
 - 2026-12-14 — 0.14.3:
   - Left sidebar UX overhaul: added a compact 28px custom-painted sidebar header
@@ -67,7 +67,7 @@ cPaint is below
     Default/Registered/Off status for 17 built-in extensions plus custom
     extensions (`.rs`, `.py`, `.ps1`, `.env`, etc.) registered per-user without
     admin rights, paired with a subtle *Set as default* menu-bar button that
-    hides automatically once `.txt` is assigned to RENotepad.
+    hides automatically once `.txt` is assigned to Notepad.
   - Taskbar Jump List *Recent* history fix using `SHARD_APPIDINFOLINK` so
     recently opened files appear in the taskbar Jump List regardless of file
     extension or `.txt` default handler.
@@ -94,7 +94,7 @@ cPaint is below
   - External file change detection on window focus (prompts to reload or keep
     your edits when a file changes on disk) and *View › Follow tail* to
     auto-reload and track appended log files.
-  - Native Windows ARM64 releases (`RENotepad-0.13.0-arm64-setup.exe` and
+  - Native Windows ARM64 releases (`arm64-setup.exe` and
     portable zip) alongside x64, plus a Scoop/Winget manifest generator and
     published Code signing policy.
 - 2026-12-10 — 0.12.1:
@@ -153,7 +153,7 @@ cPaint is below
     the gear menu: *Format minified JSON files on open*.
   - Edit › Format JSON (Shift+Alt+F) formats any JSON text as one undo step.
     In text that is not JSON, the caret goes to the error.
-  - The installer lists RE:Notepad for `.jsonl` and `.ndjson` files too.
+  - The installer lists Notepad for `.jsonl` and `.ndjson` files too.
 - 2026-11-28 — 0.8.0:
   - Undo and redo now have many levels (Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z).
     Undo back to the last save clears the unsaved dot.
@@ -241,14 +241,14 @@ cPaint is below
     that no longer exist are skipped.
   - *File › Pin to jump list* pins the open file, even with Windows' recent
     items turned off.
-  - RENotepad has its own taskbar identity, so its jump list stays the same
+  - Notepad has its own taskbar identity, so its jump list stays the same
     across updates. If you pinned 0.3.0 to the taskbar, unpin it and pin it again.
 - 2026-10-13 — 0.3.0:
   - Checks GitHub for a newer version at startup and shows a notice in the
     status bar; *Settings › Check for updates* does it on demand.
   - Installer and portable zip.
   - Windows 11 style dialogs for prompts, Go to line and About.
-- 2026-10-13 — 0.2.0: renamed RE:Notepad. Windows 11 look (title bar with tabs,
+- 2026-10-13 — 0.2.0: Windows 11 look (title bar with tabs,
   flat menu bar, settings gear, status bar with character count), tabs, Save
   all, its own icon, an About box with the story.
 - 2026-10-13 — 0.1.0: the full Windows 10 Notepad feature set, dark mode by default.

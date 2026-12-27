@@ -1,0 +1,48 @@
+[package]
+name = "suite-platform"
+version = "0.1.0"
+edition = "2021"
+description = "What each system does its own way: folders, dialogs, clipboard, printing, updates. Knows no app."
+license = "MIT"
+publish = false
+
+[dependencies]
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+raw-window-handle = "0.6"
+# On Linux through the desktop's own portal: no GTK, nothing to link.
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
+    "Win32_System_Com",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# Only for the recycle bin: the system has to call back into us before it deletes.
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell"] }
+windows-core = "0.62"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+# For the PDF that is printed. Both are in the app anyway (ZIP, fonts).
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSApplication", "NSResponder", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSError", "NSFileManager", "NSString", "NSURL"] }
+
+[dev-dependencies]
+# The PDF writer is tested on Windows too.
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }

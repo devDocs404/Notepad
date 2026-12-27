@@ -32,7 +32,6 @@ pub fn check_async(hwnd: HWND, manual: bool) {
     std::thread::spawn(move || {
         // A test hook: point the check at another repo.
         let repo = std::env::var("NOTEPAD_UPDATE_REPO")
-            .or_else(|_| std::env::var("RENOTEPAD_UPDATE_REPO"))
             .unwrap_or_else(|_| REPO.to_string());
         let outcome = match latest(&repo) {
             Ok((tag, url)) if is_newer(&tag, current()) => Outcome::Available { version: tag.trim_start_matches(['v', 'V']).to_string(), url },

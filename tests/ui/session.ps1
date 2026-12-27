@@ -3,7 +3,7 @@
 param([string]$Exe = (Join-Path $PSScriptRoot '..\..\target\release\Notepad.exe'))
 . "$PSScriptRoot\lib.ps1"
 
-$Dir = Join-Path $env:TEMP ("renotepad-session-ui-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$Dir = Join-Path $env:TEMP ("notepad-session-ui-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force $Dir | Out-Null
 $SavedFile = Join-Path $Dir 'edited.txt'
 $CleanFile = Join-Path $Dir 'clean.txt'

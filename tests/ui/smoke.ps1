@@ -6,7 +6,7 @@ param([string]$Exe = (Join-Path $PSScriptRoot '..\..\target\debug\Notepad.exe'))
 . "$PSScriptRoot\lib.ps1"
 Add-Type -Name Dpi -Namespace Z -MemberDefinition '[DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);'
 
-$File = Join-Path $env:TEMP 'renotepad-smoke.txt'
+$File = Join-Path $env:TEMP 'notepad-smoke.txt'
 [IO.File]::WriteAllText($File, "alpha beta`r`ngamma beta`r`ndelta`r`n")
 $Key = $TestKey
 $script:failed = $false
@@ -24,7 +24,7 @@ function Click($x, $y, $down = 0x201, $up = 0x202) {
   Start-Sleep -Milliseconds 300
 }
 
-Check 'title names the file' (Title $main) 'renotepad-smoke.txt - Notepad'
+Check 'title names the file' (Title $main) 'notepad-smoke.txt - Notepad'
 
 # Find: Alt+R on the "Wrap around" label must tick the box; third Find Next must wrap.
 Cmd $main 21
@@ -97,7 +97,7 @@ Check 'new tab is Untitled' (Title $main) 'Untitled - Notepad'
 Type-Text ([Q]::VisibleEdit($main)) 'scratch'
 Check 'typing marks the tab' (Title $main) '*Untitled - Notepad'
 Cmd $main 12
-Check 'Ctrl+Tab goes back' (Title $main) '*renotepad-smoke.txt - Notepad'
+Check 'Ctrl+Tab goes back' (Title $main) '*notepad-smoke.txt - Notepad'
 Click 548 26 # the + button: right of two 240 px tabs starting at x=48
 Check '+ button opens a tab' ([Q]::CountEdits($main)) 3
 Click 140 26 0x207 0x208 # middle-click the first tab: modified, so it asks

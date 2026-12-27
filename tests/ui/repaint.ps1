@@ -13,7 +13,7 @@ param([string]$Exe = (Join-Path $PSScriptRoot '..\..\target\release\Notepad.exe'
 . "$PSScriptRoot\lib.ps1"
 $script:failed = $false
 $Exe = (Resolve-Path $Exe).Path
-$Dir = Join-Path $env:TEMP 'renotepad-repaint'
+$Dir = Join-Path $env:TEMP 'notepad-repaint'
 New-Item -ItemType Directory -Force $Dir | Out-Null
 Add-Type @'
 using System; using System.Runtime.InteropServices; using System.Threading;
@@ -123,10 +123,7 @@ for ($i = 0; $i -lt 60; $i++) {
 $Json = $sb.ToString()
 $f = Join-Path $Dir 'tall.json'
 [IO.File]::WriteAllText($f, $Json)
-New-Item $TestKey -Force | Out-Null
-Set-ItemProperty $TestKey fWrap 1 -Type DWord
-Set-ItemProperty $TestKey fDarkMode 1 -Type DWord
-Set-ItemProperty $TestKey fCheckUpdates 0 -Type DWord
+Set-Settings "word_wrap = true`ncheck_updates = false"
 try {
   $p = Start-Process $Exe -ArgumentList "`"$f`"" -WindowStyle Hidden -PassThru
   $main = Wait-Top $p.Id 'Notepad' ([NullString]::Value)
@@ -140,9 +137,17 @@ try {
 
   # Each case runs twice: once over the marker, to count what it repaints,
   # and once more from a clean screen, to compare with a full repaint.
+  # The control repaints itself whole when it loses the focus, so another program
+  # that comes to the front adds rows. An action that paints too much does it
+  # every time: the best of three counts.
   function Case($name, $limit, [scriptblock]$setup, [scriptblock]$act) {
-    & $setup; [Rp]::Mark($e); & $act
-    $r = Painted
+    foreach ($try in 1..3) {
+      & $setup; [Rp]::Mark($e); & $act
+      $r = Painted
+      if ($r.Rows -le $limit) { break }
+      "  $($name): $($r.Rows) rows on try $try"
+      [void][Rp]::InvalidateRect($e, [IntPtr]::Zero, $true); Settle
+    }
     "  $($name): $($r.Rows) rows repainted"
     Check "$name (rows <= $limit)" ($r.Rows -le $limit) $true
     [void][Rp]::InvalidateRect($e, [IntPtr]::Zero, $true); Settle

@@ -4,7 +4,7 @@ param(
 )
 . "$PSScriptRoot\lib.ps1"
 $script:failed = $false
-$Dir = Join-Path $env:TEMP ("renotepad-img-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+$Dir = Join-Path $env:TEMP ("notepad-img-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 New-Item -ItemType Directory -Path $Dir | Out-Null
 
 # Create a real 64x48 transparent PNG using System.Drawing
@@ -33,7 +33,8 @@ function Find-Class($main, $cls) {
   [Q]::EnumChildWindows($main, { param($h, $l)
     $c = New-Object Text.StringBuilder 64
     [Q]::GetClassNameW($h, $c, 64) | Out-Null
-    if ($c.ToString() -eq $cls) { $script:found = $h; return $false }
+    # Visible: session restore brings back the tabs of the last start, hidden.
+    if ($c.ToString() -eq $cls -and (Is-Vis $h)) { $script:found = $h; return $false }
     $true
   }, [IntPtr]::Zero) | Out-Null
   $script:found

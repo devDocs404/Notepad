@@ -13,7 +13,9 @@ use crate::chrome::{self, Chrome, Hit, Layout, ModeButton, TabView, MENU_COUNT, 
 use crate::dialogs::{self, Template, BUTTON, EDIT, LABEL_OFFSET};
 use crate::encoding::{self, Encoding};
 use crate::explorer::{self, Explorer};
-use crate::settings::{self, Settings};
+use crate::settings::{self, ModePref, Settings};
+use crate::themes;
+use suite_theme::Mode;
 use crate::status::{self, Status};
 use crate::gutter::{self, Gutter};
 use crate::{assoc, docx_view, filedlg, gate, image_view, json, jumplist, lines, markdown, muldiv, pdf_view, preview, print, session, syntax, table_view, text, theme, undo, update, wide};
@@ -71,6 +73,7 @@ const IDM_ZOOM_IN: u16 = 40;
 const IDM_ZOOM_OUT: u16 = 41;
 const IDM_ZOOM_RESET: u16 = 42;
 const IDM_STATUS_BAR: u16 = 43;
+/// Switch between light and dark (no menu item; the UI tests post it).
 const IDM_DARK: u16 = 44;
 const IDM_ABOUT: u16 = 48;
 const IDM_CHECK_UPDATES: u16 = 49;
@@ -94,6 +97,16 @@ const IDM_SET_DEFAULT: u16 = 64;
 const IDM_REVEAL_FILE: u16 = 65;
 const IDM_RESTORE_SESSION: u16 = 66;
 const IDM_SPLIT_PREVIEW: u16 = 67;
+const IDM_MODE_SYSTEM: u16 = 68;
+const IDM_MODE_LIGHT: u16 = 69;
+const IDM_MODE_DARK: u16 = 70;
+const IDM_NEW_THEME: u16 = 71;
+const IDM_EDIT_THEME: u16 = 72;
+const IDM_THEMES_FOLDER: u16 = 73;
+/// Settings › Theme: IDM_THEME + index into App::theme_choices.
+/// The folder pane's commands start at 200.
+const IDM_THEME: u16 = 300;
+const THEMES_MAX: usize = 50;
 /// File › Recent files: IDM_RECENT + index into settings::recent().
 const IDM_RECENT: u16 = 100;
 
@@ -321,6 +334,9 @@ pub struct App {
     menus: [HMENU; MENU_COUNT],
     /// File › Recent files, filled each time it opens (init_menu).
     recent_menu: HMENU,
+    theme_menu: HMENU,
+    /// The themes that the Theme menu lists, since it last opened.
+    theme_choices: Vec<themes::Choice>,
     window_active: bool,
     tracking_mouse: bool,
     /// Scrollbars the active editor needs (vertical, horizontal); the rest are
@@ -405,7 +421,8 @@ pub fn try_app() -> Option<&'static mut App> {
 pub fn create(cmd_show: i32, args: &text::Args) -> Option<()> {
     unsafe {
         let settings = Settings::load();
-        theme::set_app_dark(settings.dark);
+        let (first_theme, theme_problem) = chosen_theme(&settings);
+        theme::set_theme(first_theme);
         let hinst = dialogs::hinstance();
         let class = wide(APP_NAME);
         let wc = WNDCLASSEXW {
@@ -421,7 +438,7 @@ pub fn create(cmd_show: i32, args: &text::Args) -> Option<()> {
         };
         RegisterClassExW(&wc);
 
-        let (menus, recent_menu) = build_menus();
+        let (menus, recent_menu, theme_menu) = build_menus();
         let a = Box::new(App {
             hwnd: std::ptr::null_mut(),
             docs: Vec::new(),
@@ -435,6 +452,8 @@ pub fn create(cmd_show: i32, args: &text::Args) -> Option<()> {
             chrome: Chrome::new(96),
             menus,
             recent_menu,
+            theme_menu,
+            theme_choices: Vec::new(),
             window_active: true,
             tracking_mouse: false,
             bars: (true, true),
@@ -561,6 +580,10 @@ pub fn create(cmd_show: i32, args: &text::Args) -> Option<()> {
             settings::set_recent_imported();
             jumplist::run_async(hwnd, jumplist::IMPORT_RECENT, vec!["/ImportNotepadRecent".into()]);
         }
+        if let Some(p) = theme_problem {
+            a.set_message(&p);
+        }
+        themes::watch(hwnd);
         SetFocus(a.view());
         Some(())
     }
@@ -618,8 +641,29 @@ fn accelerators(global: bool) -> HACCEL {
     unsafe { CreateAcceleratorTableW(table.as_ptr(), table.len() as i32) }
 }
 
+/// The mode that the settings ask for now.
+fn wanted_mode(s: &Settings) -> Mode {
+    match s.mode {
+        ModePref::System => theme::system_mode(),
+        ModePref::Dark => Mode::Dark,
+        ModePref::Light => Mode::Light,
+    }
+}
+
+fn chosen_id(s: &Settings) -> &str {
+    match wanted_mode(s) {
+        Mode::Dark => &s.dark_theme,
+        Mode::Light => &s.light_theme,
+    }
+}
+
+/// The theme that the settings ask for now, and what is wrong with its file.
+fn chosen_theme(s: &Settings) -> (suite_theme::Theme, Option<String>) {
+    themes::load(chosen_id(s), wanted_mode(s))
+}
+
 /// The popups behind File, Edit, View and the settings gear (sentence case, as in Windows 11).
-fn build_menus() -> ([HMENU; MENU_COUNT], HMENU) {
+fn build_menus() -> ([HMENU; MENU_COUNT], HMENU, HMENU) {
     unsafe {
         let add = |m: HMENU, id: u16, s: &str| {
             let w = wide(s);
@@ -692,7 +736,9 @@ fn build_menus() -> ([HMENU; MENU_COUNT], HMENU) {
         add(view, IDM_SPLIT_PREVIEW, "Markdown &split preview\tCtrl+Alt+M");
 
         let settings = CreatePopupMenu();
-        add(settings, IDM_DARK, "&Dark mode");
+        let theme = CreatePopupMenu(); // filled when it opens
+        let w = wide("&Theme");
+        AppendMenuW(settings, MF_POPUP, theme as usize, w.as_ptr());
         sep(settings);
         add(settings, IDM_CHECK_UPDATES, "Check for &updates");
         add(settings, IDM_AUTO_UPDATES, "Check for updates at &startup");
@@ -704,7 +750,7 @@ fn build_menus() -> ([HMENU; MENU_COUNT], HMENU) {
         add(settings, IDM_FILE_ASSOC, "File &associations...");
         sep(settings);
         add(settings, IDM_ABOUT, &format!("&About {APP_NAME}"));
-        ([file, edit, view, settings], recent)
+        ([file, edit, view, settings], recent, theme)
     }
 }
 
@@ -792,6 +838,7 @@ impl App {
     }
 
     fn make_font(&mut self) {
+        theme::load_suite_fonts(); // the default face is one of them
         unsafe {
             if !self.font.is_null() {
                 DeleteObject(self.font);
@@ -2590,9 +2637,89 @@ impl App {
         }
     }
 
-    fn toggle_dark(&mut self) {
-        self.settings.dark = !self.settings.dark;
-        theme::set_app_dark(self.settings.dark);
+    /// Use one mode from now on, or follow Windows.
+    fn set_mode(&mut self, mode: ModePref) {
+        self.settings.mode = mode;
+        self.theme_chosen();
+    }
+
+    /// Use a theme for its mode, and switch to that mode if it does not show now.
+    fn choose_theme(&mut self, id: String, mode: Mode) {
+        let (slot, pref) = match mode {
+            Mode::Dark => (&mut self.settings.dark_theme, ModePref::Dark),
+            Mode::Light => (&mut self.settings.light_theme, ModePref::Light),
+        };
+        *slot = id;
+        if wanted_mode(&self.settings) != mode {
+            self.settings.mode = pref;
+        }
+        self.theme_chosen();
+    }
+
+    /// Saved at once, not at close: other open windows follow the file.
+    fn theme_chosen(&mut self) {
+        self.settings.save_choices();
+        self.refresh_theme();
+    }
+
+    /// Load the chosen theme again and repaint if it differs from the one that
+    /// shows: after a choice, a change of its file, or of the Windows setting.
+    fn refresh_theme(&mut self) {
+        let (theme, problem) = chosen_theme(&self.settings);
+        if theme::set_theme(theme) {
+            self.apply_theme();
+            self.set_message(problem.as_deref().unwrap_or(""));
+        } else if let Some(p) = problem {
+            self.set_message(&p);
+        }
+    }
+
+    /// A theme file made from the theme that shows, chosen and open in a tab.
+    fn new_theme(&mut self) {
+        match themes::create_from(theme::theme()) {
+            Ok(id) => {
+                let path = themes::path(&id);
+                self.choose_theme(id, theme::theme().mode);
+                self.open_path(&path.to_string_lossy(), None);
+            }
+            Err(e) => self.error(&format!("Couldn't create the theme file.\n\n{e}")),
+        }
+    }
+
+    fn edit_theme(&mut self) {
+        let id = chosen_id(&self.settings).to_string();
+        if !themes::is_builtin(&id) {
+            self.open_path(&themes::path(&id).to_string_lossy(), None);
+        }
+    }
+
+    fn fill_theme_menu(&mut self) {
+        self.theme_choices = themes::list(THEMES_MAX);
+        let m = self.theme_menu;
+        let current = chosen_id(&self.settings);
+        unsafe {
+            while DeleteMenu(m, 0, MF_BYPOSITION) != 0 {}
+            let add = |id: u16, text: &str, on: bool| {
+                let w = wide(text);
+                AppendMenuW(m, MF_STRING | if on { MF_CHECKED } else { 0 }, id as usize, w.as_ptr());
+            };
+            add(IDM_MODE_SYSTEM, "Follow &Windows", self.settings.mode == ModePref::System);
+            add(IDM_MODE_LIGHT, "&Light", self.settings.mode == ModePref::Light);
+            add(IDM_MODE_DARK, "&Dark", self.settings.mode == ModePref::Dark);
+            AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
+            for (i, c) in self.theme_choices.iter().enumerate() {
+                add(IDM_THEME + i as u16, &c.name.replace('&', "&&"), c.id == current);
+            }
+            AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
+            add(IDM_NEW_THEME, "&New theme from this one", false);
+            add(IDM_EDIT_THEME, "&Edit this theme", false);
+            EnableMenuItem(m, IDM_EDIT_THEME as u32, MF_BYCOMMAND | if themes::is_builtin(current) { MF_GRAYED } else { MF_ENABLED });
+            add(IDM_THEMES_FOLDER, "&Open themes folder", false);
+        }
+    }
+
+    /// Give every window the active theme.
+    fn apply_theme(&mut self) {
         if self.update_available {
             self.sync_update_menu_dot();
         }
@@ -2732,7 +2859,11 @@ impl App {
         self.open_path(&path, None);
     }
 
-    fn init_menu(&self, menu: HMENU) {
+    fn init_menu(&mut self, menu: HMENU) {
+        if menu == self.theme_menu {
+            self.fill_theme_menu();
+            return;
+        }
         if menu == self.recent_menu {
             self.fill_recent_menu();
             return;
@@ -2776,7 +2907,6 @@ impl App {
             ck(IDM_FOLLOW_TAIL, self.doc().follow_tail);
             ck(IDM_LINE_NUMBERS, self.settings.line_numbers);
             ck(IDM_STATUS_BAR, self.settings.status_bar);
-            ck(IDM_DARK, self.settings.dark);
             ck(IDM_AUTO_UPDATES, self.settings.check_updates);
             ck(IDM_AUTO_FORMAT_JSON, self.settings.format_json);
             ck(IDM_RESTORE_SESSION, self.settings.restore_session);
@@ -2920,7 +3050,24 @@ impl App {
                     self.layout();
                     self.update_status();
                 }
-                IDM_DARK => self.toggle_dark(),
+                IDM_DARK => self.set_mode(if theme::is_dark() { ModePref::Light } else { ModePref::Dark }),
+                IDM_MODE_SYSTEM => self.set_mode(ModePref::System),
+                IDM_MODE_LIGHT => self.set_mode(ModePref::Light),
+                IDM_MODE_DARK => self.set_mode(ModePref::Dark),
+                IDM_NEW_THEME => self.new_theme(),
+                IDM_EDIT_THEME => self.edit_theme(),
+                IDM_THEMES_FOLDER => {
+                    let dir = themes::dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    let (verb, dir) = (wide("open"), wide(&dir.to_string_lossy()));
+                    windows_sys::Win32::UI::Shell::ShellExecuteW(self.hwnd, verb.as_ptr(), dir.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+                }
+                _ if (IDM_THEME..IDM_THEME + THEMES_MAX as u16).contains(&id) => {
+                    if let Some(c) = self.theme_choices.get((id - IDM_THEME) as usize) {
+                        let (id, mode) = (c.id.clone(), c.mode);
+                        self.choose_theme(id, mode);
+                    }
+                }
                 IDM_ABOUT => dialogs::about(self.hwnd),
                 IDM_CHECK_UPDATES | status::MESSAGE_CLICKED => {
                     self.set_message("Checking for updates…");
@@ -3599,6 +3746,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             a.save_session_now();
             0
         }
+        themes::WM_THEME_FILES => {
+            a.settings.reload_appearance();
+            a.refresh_theme();
+            0
+        }
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            // Windows switched light/dark or high contrast; anything else changes nothing.
+            a.refresh_theme();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_ERASEBKGND => 1,
         WM_CTLCOLOREDIT => theme::edit_color(wparam as HDC).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam)),
         WM_SIZE => {
@@ -4263,7 +4420,7 @@ mod tests {
     }
 
     fn scratch(name: &str) -> String {
-        let dir = std::env::temp_dir().join(format!("renotepad-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("notepad-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(name).to_string_lossy().into_owned()
     }

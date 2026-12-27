@@ -1,0 +1,591 @@
+//! The window: hands events to the app and its pixels to the screen.
+
+use crate::app::{App, Host, WindowAct, NAME, REPO};
+use np_core::encoding::Encoding;
+use std::cell::RefCell;
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use suite_platform::{dialog, lock, SystemClipboard};
+use suite_ui::{Clipboard, Cursor, Fonts, Ime, Input, Key, Memory, Mods, Pixels, Ui};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key as WKey, KeyCode, NamedKey, PhysicalKey};
+use winit::window::{CursorIcon, ResizeDirection, Theme, Window, WindowId};
+
+static SANS: &[u8] = include_bytes!("../../../vendor/suite-tokens/fonts/Geist.ttf");
+static MONO: &[u8] = include_bytes!("../../../vendor/suite-tokens/fonts/GeistMono.ttf");
+
+/// Its own folder until it replaces the Windows-only app, so neither disturbs the other.
+const APP_DIR: &str = "devDocs404/Notepad Next";
+const OLD_DIR: &str = "devDocs404/Notepad";
+
+/// What comes in beside the window's own events.
+enum Event {
+    Access(accesskit_winit::Event),
+    #[cfg(target_os = "macos")]
+    App(suite_platform::macos::AppEvent),
+}
+
+impl From<accesskit_winit::Event> for Event {
+    fn from(e: accesskit_winit::Event) -> Event {
+        Event::Access(e)
+    }
+}
+
+struct Clip(SystemClipboard);
+
+impl Clipboard for Clip {
+    fn get(&mut self) -> Option<String> {
+        self.0.get()
+    }
+    fn set(&mut self, text: String) {
+        self.0.set(text)
+    }
+}
+
+/// Shared with the app's `Host`: the window comes later than the app.
+#[derive(Default)]
+struct Shared {
+    window: Option<Arc<Window>>,
+    close: bool,
+}
+
+struct System(Rc<RefCell<Shared>>);
+
+impl System {
+    fn window(&self) -> Option<Arc<Window>> {
+        self.0.borrow().window.clone()
+    }
+}
+
+fn parent(w: &Option<Arc<Window>>) -> Option<&dyn dialog::Parent> {
+    w.as_ref().map(|w| &**w as &dyn dialog::Parent)
+}
+
+fn text<T>(r: std::io::Result<T>) -> Result<T, String> {
+    r.map_err(|e| e.to_string())
+}
+
+impl Host for System {
+    fn window(&mut self, act: WindowAct) {
+        let Some(w) = System::window(self) else { return };
+        match act {
+            WindowAct::Drag => drop(w.drag_window()),
+            WindowAct::Resize(x, y) => {
+                use ResizeDirection::*;
+                let to = match (x, y) {
+                    (-1, -1) => NorthWest,
+                    (0, -1) => North,
+                    (1, -1) => NorthEast,
+                    (-1, 0) => West,
+                    (1, 0) => East,
+                    (-1, 1) => SouthWest,
+                    (0, 1) => South,
+                    _ => SouthEast,
+                };
+                let _ = w.drag_resize_window(to);
+            }
+            WindowAct::Minimize => w.set_minimized(true),
+            WindowAct::Maximize => w.set_maximized(!w.is_maximized()),
+            WindowAct::Close => self.0.borrow_mut().close = true,
+            WindowAct::New => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).spawn();
+                }
+            }
+        }
+    }
+    fn open_files(&mut self, dir: Option<&Path>) -> Vec<PathBuf> {
+        dialog::open(parent(&System::window(self)), dir, true)
+    }
+    fn save_file(&mut self, dir: Option<&Path>, name: &str) -> Option<PathBuf> {
+        dialog::save(parent(&System::window(self)), dir, name)
+    }
+    fn pick_folder(&mut self, dir: Option<&Path>) -> Option<PathBuf> {
+        dialog::folder(parent(&System::window(self)), dir)
+    }
+    fn external(&mut self, target: &str) -> Result<(), String> {
+        text(suite_platform::open_external(target))
+    }
+    fn reveal(&mut self, path: &Path) -> Result<(), String> {
+        text(suite_platform::reveal(path))
+    }
+    fn trash(&mut self, path: &Path) -> Result<(), String> {
+        text(suite_platform::trash(path))
+    }
+    fn print(&mut self, title: &str, text: &str, font: &str, points: f32, wrap: bool) -> Result<bool, String> {
+        let p = suite_platform::Print { title, text, font, font_data: MONO, points, margins_mm: [19.0, 25.0, 19.0, 25.0], wrap };
+        suite_platform::print(parent(&System::window(self)), &p)
+    }
+    fn time_date(&mut self) -> String {
+        suite_platform::time_date_text()
+    }
+    fn latest(&mut self) -> Option<Receiver<Result<(String, String), String>>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(suite_platform::latest_release(REPO, NAME)));
+        Some(rx)
+    }
+}
+
+type Surface = softbuffer::Surface<Arc<Window>, Arc<Window>>;
+
+struct Shell {
+    app: App,
+    shared: Rc<RefCell<Shared>>,
+    proxy: EventLoopProxy<Event>,
+    window: Option<(Arc<Window>, Surface, accesskit_winit::Adapter)>,
+    clip: Clip,
+    mem: Memory,
+    mods: Mods,
+    /// Collected until the next frame: mouse moves and wheel steps come faster than the screen shows them.
+    next: Input,
+    mouse: (f32, f32),
+    down: bool,
+    last_click: (Instant, (f32, f32), u32),
+    cursor: Cursor,
+    caret: (i32, i32),
+    title: String,
+    wake: Option<Instant>,
+    /// Alt went down and nothing else since: letting go opens the menu.
+    alt: bool,
+    started: Instant,
+    /// `--time` prints how long the first frame and each key took.
+    time: bool,
+}
+
+impl Shell {
+    fn input(&self) -> Input {
+        Input { mouse: self.mouse, down: self.down, mods: self.mods, ..Input::default() }
+    }
+
+    /// Runs the app for the collected event and shows the result.
+    fn frame(&mut self) {
+        let mut input = std::mem::take(&mut self.next);
+        (input.mouse, input.down, input.mods, input.now) = (self.mouse, self.down, self.mods, Instant::now());
+        self.next = self.input();
+        let Some((w, surface, adapter)) = &mut self.window else { return };
+        let size = w.inner_size();
+        let (Some(x), Some(y)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
+        self.app.maximized = w.is_maximized();
+        if surface.resize(x, y).is_err() {
+            return;
+        }
+        let Ok(mut px) = surface.buffer_mut() else { return };
+        let scale = w.scale_factor() as f32;
+        let fonts = self.app.fonts.clone();
+        let mut again = 0;
+        let out = loop {
+            let theme = self.app.theme.clone();
+            let mut canvas = Pixels::new(&mut px, size.width as usize);
+            let mut ui = Ui::new(&mut canvas, (size.width, size.height), scale, &fonts, &theme, &mut input, &mut self.clip, &mut self.mem);
+            self.app.frame(&mut ui);
+            let out = ui.finish();
+            again += 1;
+            if !out.again || again == 6 {
+                break out;
+            }
+            input = Input { mouse: input.mouse, down: self.down, mods: self.mods, ..Input::default() };
+        };
+        w.pre_present_notify();
+        let _ = px.present();
+        self.wake = out.wake;
+        if out.cursor != self.cursor {
+            self.cursor = out.cursor;
+            w.set_cursor(match out.cursor {
+                Cursor::Arrow => CursorIcon::Default,
+                Cursor::Text => CursorIcon::Text,
+                Cursor::Hand => CursorIcon::Pointer,
+                Cursor::ResizeH => CursorIcon::EwResize,
+                Cursor::ResizeV => CursorIcon::NsResize,
+                Cursor::ResizeNwse => CursorIcon::NwseResize,
+                Cursor::ResizeNesw => CursorIcon::NeswResize,
+            });
+        }
+        // The list of an input method opens next to the caret.
+        if let Some(c) = out.ime.filter(|c| self.caret != (c.x as i32, c.y as i32)) {
+            self.caret = (c.x as i32, c.y as i32);
+            w.set_ime_cursor_area(PhysicalPosition::new(c.x, c.y), PhysicalSize::new(c.w.max(1.0), c.h));
+        }
+        let title = self.app.title();
+        if title != self.title {
+            w.set_title(&title);
+            self.title = title;
+        }
+        adapter.update_if_active(|| out.tree_update(&self.title));
+    }
+
+    fn key(&mut self, e: KeyEvent) {
+        let alt = e.logical_key == WKey::Named(NamedKey::Alt);
+        if e.state != ElementState::Pressed {
+            if alt && std::mem::take(&mut self.alt) && !cfg!(target_os = "macos") {
+                self.next.key = Some(Key::F(10));
+                self.mods = Mods::default();
+                self.frame();
+            }
+            return;
+        }
+        self.alt = alt && !e.repeat && !self.mods.ctrl && !self.mods.shift;
+        let start = Instant::now();
+        let key = match &e.logical_key {
+            WKey::Named(n) => named(*n),
+            WKey::Character(s) => {
+                // A Russian or Greek layout has no "c": then the place of the key counts.
+                // With Shift or Alt the sign can be another one: the key still counts as its letter.
+                let c = s.chars().next().filter(|c| c.is_ascii() && !self.mods.shift && !self.mods.alt).or(sign(e.physical_key)).or(s.chars().next());
+                c.map(|c| Key::Letter(c.to_ascii_lowercase()))
+            }
+            _ => None,
+        };
+        self.next.key = key;
+        // Alt alone is for menus, except on a Mac, where it types signs.
+        let types = if cfg!(target_os = "macos") { !self.mods.logo && !self.mods.ctrl } else { self.mods.ctrl == self.mods.alt && !self.mods.logo };
+        if types {
+            self.next.text = e.text.as_deref().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
+        }
+        if key.is_none() && self.next.text.is_empty() {
+            return;
+        }
+        self.frame();
+        if self.time {
+            println!("key to paint {:.2} ms", start.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+
+    fn redraw(&self) {
+        if let Some((w, ..)) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    fn remember_size(&mut self) {
+        if let Some((w, ..)) = &self.window {
+            self.app.state.maximized = w.is_maximized();
+            if !w.is_maximized() && w.is_minimized() != Some(true) {
+                let s = w.inner_size().to_logical::<f64>(w.scale_factor());
+                self.app.state.window = (s.width, s.height);
+            }
+        }
+    }
+
+    fn leave_if_closed(&mut self, el: &ActiveEventLoop) {
+        if self.shared.borrow().close {
+            el.exit();
+        }
+    }
+}
+
+fn named(n: NamedKey) -> Option<Key> {
+    Some(match n {
+        NamedKey::ArrowLeft => Key::Left,
+        NamedKey::ArrowRight => Key::Right,
+        NamedKey::ArrowUp => Key::Up,
+        NamedKey::ArrowDown => Key::Down,
+        NamedKey::Home => Key::Home,
+        NamedKey::End => Key::End,
+        NamedKey::PageUp => Key::PageUp,
+        NamedKey::PageDown => Key::PageDown,
+        NamedKey::Backspace => Key::Backspace,
+        NamedKey::Delete => Key::Delete,
+        NamedKey::Insert => Key::Insert,
+        NamedKey::Enter => Key::Enter,
+        NamedKey::Tab => Key::Tab,
+        NamedKey::Escape => Key::Escape,
+        NamedKey::Space => Key::Letter(' '),
+        NamedKey::F1 => Key::F(1),
+        NamedKey::F2 => Key::F(2),
+        NamedKey::F3 => Key::F(3),
+        NamedKey::F4 => Key::F(4),
+        NamedKey::F5 => Key::F(5),
+        NamedKey::F6 => Key::F(6),
+        NamedKey::F7 => Key::F(7),
+        NamedKey::F8 => Key::F(8),
+        NamedKey::F9 => Key::F(9),
+        NamedKey::F10 => Key::F(10),
+        NamedKey::F11 => Key::F(11),
+        NamedKey::F12 => Key::F(12),
+        _ => return None,
+    })
+}
+
+/// The letter or digit on a key of a US keyboard.
+fn sign(k: PhysicalKey) -> Option<char> {
+    let PhysicalKey::Code(c) = k else { return None };
+    const LETTERS: [KeyCode; 26] = {
+        use KeyCode::*;
+        [KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO, KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ]
+    };
+    LETTERS.iter().position(|l| *l == c).map(|i| (b'a' + i as u8) as char)
+}
+
+impl ApplicationHandler<Event> for Shell {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let (width, height) = self.app.state.window;
+        let look = Window::default_attributes().with_title(self.app.title()).with_visible(false).with_inner_size(LogicalSize::new(width, height)).with_min_inner_size(LogicalSize::new(360.0, 240.0));
+        #[cfg(target_os = "macos")]
+        let look = {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            look.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let look = look.with_decorations(false);
+        #[cfg(windows)]
+        let look = {
+            use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+            look.with_undecorated_shadow(true).with_corner_preference(CornerPreference::Round)
+        };
+        #[cfg(target_os = "linux")]
+        let look = {
+            // The desktop finds the icon and name by this id, in the .desktop file.
+            const ID: &str = "io.github.devdocs404.notepad";
+            let look = winit::platform::wayland::WindowAttributesExtWayland::with_name(look, ID, "notepad");
+            winit::platform::x11::WindowAttributesExtX11::with_name(look, ID, "notepad")
+        };
+        let w = Arc::new(el.create_window(look).expect("a window"));
+        let adapter = accesskit_winit::Adapter::with_event_loop_proxy(el, &w, self.proxy.clone());
+        w.set_ime_allowed(true);
+        if self.app.state.maximized {
+            w.set_maximized(true);
+        }
+        let context = softbuffer::Context::new(w.clone()).expect("a display");
+        let surface = Surface::new(&context, w.clone()).expect("a surface");
+        self.shared.borrow_mut().window = Some(w.clone());
+        self.app.system_dark = w.theme() != Some(Theme::Light);
+        self.app.refresh_theme();
+        self.window = Some((w.clone(), surface, adapter));
+        // Painted before it shows, so it never flashes white.
+        self.frame();
+        w.set_visible(true);
+        if self.time {
+            println!("first paint {:.1} ms after start", self.started.elapsed().as_secs_f64() * 1e3);
+        }
+        self.app.start_update_check();
+        self.redraw();
+    }
+
+    fn user_event(&mut self, el: &ActiveEventLoop, e: Event) {
+        #[allow(clippy::infallible_destructuring_match)] // macOS has a second kind
+        let e = match e {
+            Event::Access(e) => e,
+            #[cfg(target_os = "macos")]
+            Event::App(e) => {
+                match e {
+                    suite_platform::macos::AppEvent::Open(files) => files.iter().for_each(|f| self.app.open_argument(f, None)),
+                    suite_platform::macos::AppEvent::Quit => self.app.close_window(),
+                }
+                self.redraw();
+                return self.leave_if_closed(el);
+            }
+        };
+        let _ = el;
+        match e.window_event {
+            accesskit_winit::WindowEvent::InitialTreeRequested => {}
+            accesskit_winit::WindowEvent::ActionRequested(a) => self.next.action = Some(a),
+            accesskit_winit::WindowEvent::AccessibilityDeactivated => return,
+        }
+        self.frame();
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.leave_if_closed(el);
+        if self.wake.is_some_and(|t| t <= Instant::now()) {
+            self.wake = None;
+            self.redraw();
+        }
+        el.set_control_flow(self.wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.remember_size();
+        self.app.save_session();
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, e: WindowEvent) {
+        if let Some((w, _, adapter)) = &mut self.window {
+            adapter.process_event(w, &e);
+        }
+        match e {
+            WindowEvent::CloseRequested => {
+                self.app.close_window();
+                self.redraw();
+            }
+            WindowEvent::RedrawRequested => self.frame(),
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.remember_size();
+                self.redraw();
+            }
+            WindowEvent::ThemeChanged(t) => {
+                self.app.system_dark = t == Theme::Dark;
+                self.app.refresh_theme();
+                self.redraw();
+            }
+            WindowEvent::Focused(on) => {
+                if on {
+                    self.app.focused();
+                } else {
+                    self.alt = false;
+                    self.down = false;
+                    self.app.save_session();
+                }
+                self.redraw();
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                let m = m.state();
+                self.mods = Mods { shift: m.shift_key(), ctrl: m.control_key(), alt: m.alt_key(), logo: m.super_key() };
+            }
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => self.key(event),
+            WindowEvent::Ime(ime) => {
+                self.next.ime = match ime {
+                    winit::event::Ime::Preedit(text, caret) => Some(Ime::Preedit(text, caret)),
+                    winit::event::Ime::Commit(text) => Some(Ime::Commit(text)),
+                    winit::event::Ime::Disabled => Some(Ime::Preedit(String::new(), None)),
+                    winit::event::Ime::Enabled => return,
+                };
+                self.frame();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let k = self.window.as_ref().map_or(1.0, |w| w.0.scale_factor());
+                self.mouse = ((position.x / k) as f32, (position.y / k) as f32);
+                self.next.moved = true;
+                self.redraw();
+            }
+            WindowEvent::CursorLeft { .. } if !self.down => {
+                self.mouse = Input::default().mouse;
+                self.redraw();
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.alt = false;
+                let down = state == ElementState::Pressed;
+                match button {
+                    MouseButton::Left => {
+                        self.down = down;
+                        self.next.pressed = down;
+                        self.next.released = !down;
+                        if down {
+                            let (at, (x, y), n) = self.last_click;
+                            let near = (x - self.mouse.0).abs() < 4.0 && (y - self.mouse.1).abs() < 4.0;
+                            let n = if near && at.elapsed() < Duration::from_millis(500) { n % 3 + 1 } else { 1 };
+                            self.last_click = (Instant::now(), self.mouse, n);
+                            self.next.clicks = n;
+                        }
+                    }
+                    MouseButton::Right => self.next.right = !down,
+                    MouseButton::Middle => self.next.middle = down,
+                    _ => return,
+                }
+                self.frame();
+                // The system moves the window itself, and takes the end of the click.
+                if down && self.mem.active.is_none() {
+                    self.down = false;
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                const STEP: f32 = 54.0;
+                let k = self.window.as_ref().map_or(1.0, |w| w.0.scale_factor() as f32);
+                let (mut x, mut y) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (-x * STEP, -y * STEP),
+                    MouseScrollDelta::PixelDelta(p) => (-p.x as f32 / k, -p.y as f32 / k),
+                };
+                if self.mods.shift && x == 0.0 {
+                    (x, y) = (y, 0.0);
+                }
+                self.next.wheel.0 += x;
+                self.next.wheel.1 += y;
+                self.redraw();
+            }
+            WindowEvent::DroppedFile(p) => {
+                self.app.open_argument(&p, None);
+                self.redraw();
+            }
+            _ => {}
+        }
+        self.leave_if_closed(el);
+    }
+}
+
+/// The first start takes over what the user chose in the Windows-only app. It only reads there.
+fn adopt(config: &Path, old: &Path) {
+    let file = "settings.toml";
+    if config.join(file).exists() || !old.join(file).exists() || std::fs::create_dir_all(config.join("themes")).is_err() {
+        return;
+    }
+    let _ = std::fs::copy(old.join(file), config.join(file));
+    for t in std::fs::read_dir(old.join("themes")).into_iter().flatten().flatten() {
+        let _ = std::fs::copy(t.path(), config.join("themes").join(t.file_name()));
+    }
+}
+
+pub fn run() {
+    let started = Instant::now();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut flag = |names: &[&str]| {
+        let n = args.len();
+        args.retain(|a| !names.iter().any(|f| a.eq_ignore_ascii_case(f)));
+        args.len() < n
+    };
+    let time = flag(&["--time"]);
+    let print = cfg!(windows) && flag(&["/p"]);
+    let forced = if cfg!(windows) && flag(&["/a"]) {
+        Some(Encoding::Ansi)
+    } else if cfg!(windows) && flag(&["/w"]) {
+        Some(Encoding::Utf16Le)
+    } else {
+        None
+    };
+    // Windows Notepad takes "my notes.txt" without quotes.
+    let joined = args.join(" ");
+    let files: Vec<PathBuf> = if args.len() > 1 && !Path::new(&args[0]).exists() && Path::new(&joined).exists() { vec![joined.into()] } else { args.iter().map(PathBuf::from).collect() };
+
+    let config = suite_platform::config_dir(APP_DIR);
+    let session = suite_platform::data_dir(APP_DIR).join("session");
+    adopt(&config, &suite_platform::config_dir(OLD_DIR));
+    let _ = std::fs::create_dir_all(&session);
+    // One window keeps the session; the others ask before they lose text.
+    let lock = lock::take(&session.join("lock"));
+    let shared = Rc::new(RefCell::new(Shared::default()));
+    let fonts = Fonts::new(&[SANS, MONO], suite_theme::font::SANS, suite_theme::font::MONO);
+    let mut app = App::new(config, lock.is_some().then_some(session), fonts, true, Box::new(System(shared.clone())));
+    for f in &files {
+        app.open_argument(f, forced);
+    }
+    if print {
+        app.print();
+        return;
+    }
+    let el = EventLoop::with_user_event().build().expect("an event loop");
+    let proxy = el.create_proxy();
+    #[cfg(target_os = "macos")]
+    {
+        let proxy = proxy.clone();
+        suite_platform::macos::on_app_event(move |e| _ = proxy.send_event(Event::App(e)));
+    }
+    let mut shell = Shell {
+        app,
+        shared,
+        proxy,
+        window: None,
+        clip: Clip(SystemClipboard::new()),
+        mem: Memory::default(),
+        mods: Mods::default(),
+        next: Input::default(),
+        mouse: Input::default().mouse,
+        down: false,
+        last_click: (started, (0.0, 0.0), 0),
+        cursor: Cursor::Arrow,
+        caret: (-1, -1),
+        title: String::new(),
+        wake: None,
+        alt: false,
+        started,
+        time,
+    };
+    el.run_app(&mut shell).expect("the event loop");
+}

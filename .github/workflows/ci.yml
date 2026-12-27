@@ -6,6 +6,32 @@ on:
   pull_request:
 
 jobs:
+  # The new app and its crates, on the systems that the current app does not run on.
+  core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: No app name in the shared crates
+        # App::Notepad is the name of a palette in suite-tokens.
+        run: |
+          if grep -rin notepad crates/suite-* | grep -v App::Notepad; then
+            echo "::error::crates/suite-* must not know an app"; exit 1
+          fi
+      - name: Tests
+        run: cargo test --locked -p np-core -p np-editor -p suite-theme -p suite-ui -p suite-platform -p np-viewers -p np-desktop
+      - name: Release size (5 MB at most)
+        run: |
+          cargo build --release --locked -p np-desktop
+          size=$(($(wc -c < target/release/notepad-next)))
+          echo "notepad-next is $size bytes"
+          if [ $size -gt $((5 * 1024 * 1024)) ]; then echo "::error::notepad-next is over 5 MB"; exit 1; fi
+
   test:
     runs-on: windows-latest
     steps:
@@ -15,4 +41,14 @@ jobs:
       - name: Unit tests
         run: cargo test --locked
       - name: Clippy
-        run: cargo clippy --release --locked --all-targets -- -D warnings
+        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings
+      - name: Release size (5 MB at most)
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE) { exit 1 }
+          foreach ($exe in "Notepad.exe", "notepad-next.exe") {
+            $mb = (Get-Item target/release/$exe).Length / 1MB
+            "{0} is {1:n2} MB" -f $exe, $mb
+            if ($mb -gt 5) { throw "$exe is over 5 MB" }
+          }

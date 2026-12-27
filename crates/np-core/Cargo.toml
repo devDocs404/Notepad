@@ -1,0 +1,18 @@
+[package]
+name = "np-core"
+version = "0.1.0"
+edition = "2021"
+description = "Notepad without windows: text, undo, encodings, search, syntax, JSON, Markdown, sessions. Runs on every system."
+license = "MIT"
+publish = false
+
+[dependencies]
+# The Markdown preview (markdown.rs). No default features: no HTML writer, no SIMD.
+pulldown-cmark = { version = "0.13.6", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization"] }
+
+[lints.rust]
+# RUSTFLAGS="--cfg np_portable" uses sys/portable.rs on Windows too, to test it there.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(np_portable)"] }

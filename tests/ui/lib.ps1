@@ -6,12 +6,26 @@
 # (NOTEPAD_KEY), never in HKCU\Software\devDocs404\Notepad. Its first-start import of
 # Notepad's recent files reads a list that does not exist (NOTEPAD_PINS_FROM).
 # A script that needs a list of its own sets NOTEPAD_PINS_FROM again.
-$env:NOTEPAD_KEY = 'Software\Notepad.Test'
+# NOTEPAD_TEST_ID gives a run its own key and folders, so scripts can run side by side.
+# Not folderpane.ps1: it takes the focus from the others.
+$TestId = if ($env:NOTEPAD_TEST_ID) { ".$env:NOTEPAD_TEST_ID" } else { '' }
+$env:NOTEPAD_KEY = "Software\Notepad.Test$TestId"
 $TestKey = "HKCU:\$env:NOTEPAD_KEY"
-$env:NOTEPAD_SESSION_DIR = Join-Path $env:TEMP 'notepad-test-session'
+$env:NOTEPAD_SESSION_DIR = Join-Path $env:TEMP "notepad-test-session$TestId"
 $env:NOTEPAD_PINS_FROM = 'Notepad.Test.NoSuchList'
 Remove-Item $TestKey -Recurse -ErrorAction SilentlyContinue
 Remove-Item $env:NOTEPAD_SESSION_DIR -Recurse -ErrorAction SilentlyContinue
+$env:NOTEPAD_CONFIG_DIR = Join-Path $env:TEMP "notepad-test-config$TestId"
+Remove-Item $env:NOTEPAD_CONFIG_DIR -Recurse -ErrorAction SilentlyContinue
+# settings.toml for the next start: dark, as the scripts expect, plus these lines.
+# No update check unless a script asks: GitHub allows 60 an hour from one address,
+# and a run of all scripts used them up.
+function Set-Settings([string]$Lines = '') {
+  if ($Lines -notmatch 'check_updates') { $Lines += "`ncheck_updates = false" }
+  New-Item -ItemType Directory -Force $env:NOTEPAD_CONFIG_DIR | Out-Null
+  [IO.File]::WriteAllText("$env:NOTEPAD_CONFIG_DIR\settings.toml", "$Lines`n[appearance]`nmode = `"dark`"`n")
+}
+Set-Settings
 
 Add-Type -AssemblyName System.Drawing
 Add-Type @'
