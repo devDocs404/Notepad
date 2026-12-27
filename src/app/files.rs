@@ -1,0 +1,532 @@
+use super::*;
+
+impl App {
+    // ------------------------------------------------------------ files
+
+    pub(super) fn open_from_command_line(&mut self, arg: &str, forced: Option<Encoding>) {
+        let mut path = std::path::absolute(arg).unwrap_or_else(|_| arg.into());
+        if path.is_dir() {
+            // A folder (Notepad fails on one) opens in the folder pane.
+            self.set_folder(Some(path));
+            return;
+        }
+        if !path.exists() && path.extension().is_none() {
+            path.set_extension("txt");
+        }
+        let p = path.to_string_lossy().into_owned();
+        if path.exists() {
+            self.open_path(&p, forced);
+            return;
+        }
+        let msg = format!("Cannot find the {p} file.\n\nDo you want to create a new file?");
+        match dialogs::message_box(self.hwnd, APP_NAME, &msg, &[("&Yes", IDYES), ("&No", IDNO), ("Cancel", IDCANCEL)]) {
+            IDYES => match std::fs::File::create(&path) {
+                Ok(_) => {
+                    self.open_path(&p, forced);
+                }
+                Err(e) => self.error(&format!("{p}\n{e}")),
+            },
+            IDCANCEL => unsafe {
+                PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
+            },
+            _ => {}
+        }
+    }
+
+    /// Open a file in its own tab: switch to it if already open, reuse an untouched Untitled tab.
+    pub(super) fn open_path(&mut self, path: &str, forced: Option<Encoding>) {
+        let same = |d: &Doc| d.path.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(path));
+        if let Some(i) = self.docs.iter().position(same) {
+            // Opened again, so it moves to the top of the recent files like a first open.
+            settings::add_recent(path);
+            add_to_shell_recent(path);
+            self.switch_to(i);
+            if forced.is_some() && !self.modified() {
+                self.load(path, forced);
+            }
+            return;
+        }
+        let reuse = self.is_pristine(self.cur);
+        if !reuse {
+            self.new_tab();
+        }
+        if !self.load(path, forced) && !reuse {
+            self.close_tab(self.cur);
+        }
+    }
+
+    /// Load a file into the active tab. Images open in the image viewer; very
+    /// large files show the non-blocking in-tab gate before reading.
+    pub(super) fn load(&mut self, path: &str, forced: Option<Encoding>) -> bool {
+        self.load_with_opts(path, forced, true)
+    }
+
+    pub(super) fn load_with_opts(&mut self, path: &str, forced: Option<Encoding>, append_log: bool) -> bool {
+        self.set_preview(false);
+        self.clear_image_and_gate();
+        let len = match std::fs::metadata(path) {
+            Ok(m) if m.len() >= MAX_FILE => {
+                self.error(&format!("The file {path} is too large for {APP_NAME}."));
+                return false;
+            }
+            Ok(m) => m.len(),
+            Err(e) => {
+                self.error(&format!("{path}\n{e}"));
+                return false;
+            }
+        };
+        if forced.is_none() {
+            match route_doc_kind(path) {
+                DocKind::Image(kind) if len < gate::threshold() => return self.load_image(path, kind),
+                DocKind::Pdf => return self.load_pdf(path),
+                DocKind::Spreadsheet => return self.load_spreadsheet(path),
+                DocKind::Zip => return self.load_zip(path),
+                DocKind::Docx => return self.load_docx(path),
+                DocKind::Csv => return self.load_csv(path),
+                DocKind::Rtf if len < gate::threshold() => return self.load_rtf(path),
+                _ => {}
+            }
+        }
+        let gate_kind = if forced.is_none() {
+            gate::classify(path, len)
+        } else if len >= gate::threshold() {
+            Some(gate::GateKind::Large)
+        } else {
+            None
+        };
+        if let Some(kind) = gate_kind {
+            self.show_gate(path, len, kind, forced);
+            return true;
+        }
+        self.load_text_with_opts(path, forced, false, append_log)
+    }
+
+    pub(super) fn load_image(&mut self, path: &str, kind: image_view::ImageKind) -> bool {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.error(&format!("{path}\n{e}"));
+                return false;
+            }
+        };
+        let iv = image_view::create(self.hwnd, kind, &bytes);
+        let d = self.doc_mut();
+        d.path = Some(path.to_string());
+        d.encoding = Encoding::Utf8;
+        d.kind = DocKind::Image(kind);
+        d.image_kind = Some(kind);
+        d.image_view = iv;
+        d.image_hex_readonly = false;
+        d.large_mode = false;
+        d.disk_stamp = file_stamp(path);
+        d.hist.reset();
+        settings::add_recent(path);
+        add_to_shell_recent(path);
+        self.switch_to(self.cur);
+        self.follow_tab();
+        true
+    }
+
+
+    pub(super) fn load_pdf(&mut self, path: &str) -> bool {
+        let pv = pdf_view::create(self.hwnd, path);
+        let d = self.doc_mut();
+        d.path = Some(path.to_string());
+        d.kind = DocKind::Pdf;
+        d.encoding = Encoding::Utf8;
+        d.pdf_view = pv;
+        d.disk_stamp = file_stamp(path);
+        d.hist.reset();
+        settings::add_recent(path);
+        add_to_shell_recent(path);
+        self.switch_to(self.cur);
+        self.follow_tab();
+        true
+    }
+
+    pub(super) fn load_csv(&mut self, path: &str) -> bool {
+        if !self.load_text(path, None, false) {
+            return false;
+        }
+        let text = String::from_utf16_lossy(&self.doc().shadow);
+        let model = table_view::parse_csv_tsv(&text, path);
+        let tv = table_view::create(self.hwnd, model);
+        let d = self.doc_mut();
+        d.kind = DocKind::Csv;
+        d.table_view = tv;
+        self.switch_to(self.cur);
+        self.follow_tab();
+        true
+    }
+
+    pub(super) fn load_spreadsheet(&mut self, path: &str) -> bool {
+        let model = match table_view::load_spreadsheet(path) {
+            Ok(m) => m,
+            Err(e) => {
+                self.error(&format!("{path}
+{e}"));
+                return false;
+            }
+        };
+        let tv = table_view::create(self.hwnd, model);
+        let d = self.doc_mut();
+        d.path = Some(path.to_string());
+        d.kind = DocKind::Spreadsheet;
+        d.encoding = Encoding::Utf8;
+        d.table_view = tv;
+        d.disk_stamp = file_stamp(path);
+        d.hist.reset();
+        settings::add_recent(path);
+        add_to_shell_recent(path);
+        self.switch_to(self.cur);
+        self.follow_tab();
+        true
+    }
+
+    pub(super) fn load_zip(&mut self, path: &str) -> bool {
+        let model = match table_view::load_zip(path) {
+            Ok(m) => m,
+            Err(e) => {
+                self.error(&format!("{path}
+{e}"));
+                return false;
+            }
+        };
+        let tv = table_view::create(self.hwnd, model);
+        let d = self.doc_mut();
+        d.path = Some(path.to_string());
+        d.kind = DocKind::Zip;
+        d.encoding = Encoding::Utf8;
+        d.table_view = tv;
+        d.disk_stamp = file_stamp(path);
+        d.hist.reset();
+        settings::add_recent(path);
+        add_to_shell_recent(path);
+        self.switch_to(self.cur);
+        self.follow_tab();
+        true
+    }
+
+    pub(super) fn load_rtf(&mut self, path: &str) -> bool {
+        if !self.load_text(path, None, false) {
+            return false;
+        }
+        self.doc_mut().kind = DocKind::Rtf;
+        self.set_preview(true);
+        self.follow_tab();
+        true
+    }
+
+    pub(super) fn load_docx(&mut self, path: &str) -> bool {
+        let doc = match docx_view::load_docx(path) {
+            Ok(d) => d,
+            Err(e) => {
+                self.error(&format!("{path}
+{e}"));
+                return false;
+            }
+        };
+        let d = self.doc_mut();
+        d.path = Some(path.to_string());
+        d.kind = DocKind::Docx;
+        d.encoding = Encoding::Utf8;
+        d.docx_doc = Some(doc);
+        d.disk_stamp = file_stamp(path);
+        d.hist.reset();
+        settings::add_recent(path);
+        add_to_shell_recent(path);
+        self.set_preview(true);
+        self.follow_tab();
+        true
+    }
+
+    pub(super) fn load_text(&mut self, path: &str, forced: Option<Encoding>, large_mode: bool) -> bool {
+        self.load_text_with_opts(path, forced, large_mode, true)
+    }
+
+    pub(super) fn load_text_with_opts(&mut self, path: &str, forced: Option<Encoding>, large_mode: bool, append_log: bool) -> bool {
+        self.set_preview(false);
+        self.clear_image_and_gate();
+        unsafe { SendMessageW(self.edit(), EM_SETREADONLY, 0, 0) };
+        self.doc_mut().large_mode = large_mode;
+        self.doc_mut().binary_readonly = false;
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.error(&format!("{path}\n{e}"));
+                return false;
+            }
+        };
+        let enc = forced.unwrap_or_else(|| encoding::detect(&bytes));
+        let mut content = encoding::decode(&bytes, enc);
+        nul_to_space(&mut content);
+        // A minified .json opens formatted, not marked as changed: a save
+        // writes it formatted. Text that is not JSON opens as it is.
+        let formatted = !large_mode && self.settings.format_json && json::is_json(path) && json::is_one_line(&content) && {
+            match json::format(&content, &[13, 10]) {
+                Ok(f) if f != content => {
+                    content = f;
+                    true
+                }
+                _ => false,
+            }
+        };
+        // A big text needs the vertical bar on any screen. Showing it after the
+        // text is in narrows the text, and a wrapped text wraps again (240 ms
+        // for 500 KB). A wrong guess costs only that: fit_scrollbars corrects it.
+        if self.settings.wrap && content.len() > 200_000 && !self.bars.0 {
+            self.bars.0 = true;
+            self.layout();
+        }
+        let e = self.edit();
+        unsafe {
+            SendMessageW(e, WM_SETREDRAW, 0, 0);
+            SUPPRESS.with(|f| f.set(true));
+            set_edit_text(e, &content);
+            SUPPRESS.with(|f| f.set(false));
+            SendMessageW(e, EM_SETENDOFLINE, EC_ENDOFLINE_DETECTFROMCONTENT, 0);
+            SendMessageW(e, EM_EMPTYUNDOBUFFER, 0, 0);
+            SendMessageW(e, EM_SETMODIFY, 0, 0);
+            SendMessageW(e, EM_SETSEL, 0, 0);
+            SendMessageW(e, EM_SCROLLCARET, 0, 0);
+            SendMessageW(e, WM_SETREDRAW, 1, 0);
+            InvalidateRect(e, std::ptr::null(), 1);
+        }
+        let d = self.doc_mut();
+        d.path = Some(path.to_string());
+        d.kind = if markdown::is_markdown(path) { DocKind::Markdown } else { DocKind::Text };
+        d.encoding = enc;
+        d.disk_stamp = file_stamp(path);
+        // The toggled `<details>` numbers belong to the text that this load replaced.
+        d.details.clear();
+        d.hist.reset();
+        d.brackets = None;
+        let log = append_log && text::is_log_file(&content);
+        let end = content.len();
+        d.rev = d.rev.wrapping_add(1);
+        d.shadow = content;
+        if log {
+            unsafe {
+                SendMessageW(e, EM_SETSEL, end, end as isize);
+                SendMessageW(e, EM_SCROLLCARET, 0, 0);
+            }
+            self.replace_sel(&text::timestamp(true));
+        }
+        add_to_shell_recent(path);
+        settings::add_recent(path);
+        self.update_title();
+        self.invalidate_chrome();
+        self.set_message(if formatted { "Formatted the minified JSON. Save keeps the new layout." } else { "" });
+        self.update_status();
+        self.fit_scrollbars();
+        self.schedule_session_save();
+        true
+    }
+
+
+    pub(super) fn toggle_follow_tail(&mut self) {
+        if self.doc().path.is_none() {
+            return;
+        }
+        let on = !self.doc().follow_tail;
+        self.doc_mut().follow_tail = on;
+        if on {
+            unsafe { SetTimer(self.hwnd, TAIL_TIMER, 500, None) };
+            let e = self.edit();
+            let end = self.doc().shadow.len();
+            unsafe {
+                SendMessageW(e, EM_SETSEL, end, end as isize);
+                SendMessageW(e, EM_SCROLLCARET, 0, 0);
+            }
+            self.set_message("Following tail.");
+        } else {
+            if !self.docs.iter().any(|d| d.follow_tail) {
+                unsafe { KillTimer(self.hwnd, TAIL_TIMER) };
+            }
+            self.set_message("");
+        }
+    }
+
+    /// Reload an unmodified file in Follow tail mode and scroll to its end.
+    pub(super) fn reload_tail(&mut self, path: &str) {
+        let Ok(meta) = std::fs::metadata(path) else { return };
+        if meta.len() >= MAX_FILE {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(path) else { return };
+        let enc = self.doc().encoding;
+        let mut content = encoding::decode(&bytes, enc);
+        nul_to_space(&mut content);
+        let end = content.len();
+        let e = self.edit();
+        unsafe {
+            SendMessageW(e, WM_SETREDRAW, 0, 0);
+            SUPPRESS.with(|f| f.set(true));
+            set_edit_text(e, &content);
+            SUPPRESS.with(|f| f.set(false));
+            SendMessageW(e, EM_SETMODIFY, 0, 0);
+            SendMessageW(e, EM_SETSEL, end, end as isize);
+            SendMessageW(e, EM_SCROLLCARET, 0, 0);
+            SendMessageW(e, WM_SETREDRAW, 1, 0);
+            InvalidateRect(e, std::ptr::null(), 1);
+        }
+        let d = self.doc_mut();
+        d.disk_stamp = file_stamp(path);
+        d.hist.reset();
+        d.brackets = None;
+        d.rev = d.rev.wrapping_add(1);
+        d.shadow = content;
+        self.update_status();
+        self.fit_scrollbars();
+    }
+
+    pub(super) fn poll_tail(&mut self) {
+        if !self.docs.iter().any(|d| d.follow_tail) {
+            unsafe { KillTimer(self.hwnd, TAIL_TIMER) };
+            return;
+        }
+        if !self.doc().follow_tail || self.modified() || !self.preview().is_null() {
+            return;
+        }
+        let Some(path) = self.doc().path.clone() else { return };
+        let Some(now) = file_stamp(&path) else { return };
+        if self.doc().disk_stamp != Some(now) {
+            self.reload_tail(&path);
+        }
+    }
+
+    /// Check whether the active tab's file changed on disk since last load/save.
+    pub(super) fn check_external_change(&mut self) {
+        if self.prompting_reload || CLOSING.with(|c| c.get()) || unsafe { IsWindowVisible(self.hwnd) == 0 } {
+            return;
+        }
+        let Some(path) = self.doc().path.clone() else { return };
+        let Some(prev) = self.doc().disk_stamp else { return };
+        let Some(now) = file_stamp(&path) else { return };
+        if now == prev {
+            return;
+        }
+        // Update stamp first so we never prompt twice for the same disk version.
+        self.doc_mut().disk_stamp = Some(now);
+        if self.doc().follow_tail && !self.modified() {
+            self.reload_tail(&path);
+            return;
+        }
+        self.prompting_reload = true;
+        let msg = format!("{path}\n\nThis file has been modified by another program.\nDo you want to reload it?");
+        let ans = dialogs::message_box(self.hwnd, APP_NAME, &msg, &[("Reload", IDYES), ("Keep mine", IDNO)]);
+        self.prompting_reload = false;
+        if ans == IDYES {
+            let enc = self.doc().encoding;
+            self.load(&path, Some(enc));
+        }
+    }
+
+    pub(super) fn write(&mut self, path: &str, enc: Encoding) -> bool {
+        let content = get_edit_text(self.edit());
+        let bytes = match encoding::encode(&content, enc, false) {
+            Ok(b) => b,
+            Err(()) => {
+                let msg = "This file contains characters in Unicode format which will be lost if you save this file as an ANSI encoded text file. To keep the Unicode information, click Cancel below and then select one of the Unicode options from the Encoding drop down list. Continue?";
+                if dialogs::message_box(self.hwnd, APP_NAME, msg, &[("OK", IDOK), ("Cancel", IDCANCEL)]) != IDOK {
+                    return false;
+                }
+                encoding::encode(&content, enc, true).unwrap_or_default()
+            }
+        };
+        if let Err(e) = write_file(path, &bytes) {
+            self.error(&format!("{path}\n{e}"));
+            return false;
+        }
+        let d = self.doc_mut();
+        let moved = d.path.as_deref().map(|p| std::path::Path::new(p).parent()) != Some(std::path::Path::new(path).parent());
+        d.path = Some(path.to_string());
+        d.encoding = enc;
+        d.disk_stamp = file_stamp(path);
+        settings::add_recent(path);
+        if moved {
+            // Pictures and relative links resolve against the new folder.
+            self.render_preview(self.cur);
+        }
+        unsafe { SendMessageW(self.edit(), EM_SETMODIFY, 0, 0) };
+        let buf_id = self.doc().buf_id;
+        {
+            let d = self.doc_mut();
+            d.hist.mark_saved();
+            d.saved_buf_rev = None;
+        }
+        if self.hot_exit_active() {
+            session::remove_buffer(&self.session_dir, buf_id);
+            self.schedule_session_save();
+        }
+        self.update_title();
+        self.invalidate_chrome();
+        self.update_status();
+        true
+    }
+
+    pub(super) fn save(&mut self) -> bool {
+        if self.doc().binary_readonly || self.doc().image_hex_readonly || !self.doc().gate.is_null() || !self.doc().image_view.is_null() {
+            return false;
+        }
+        match self.doc().path.clone() {
+            Some(p) => self.write(&p, self.doc().encoding),
+            None => self.save_as(),
+        }
+    }
+
+    pub(super) fn save_as(&mut self) -> bool {
+        match filedlg::save_as(self.hwnd, self.doc().path.as_deref(), self.doc().encoding) {
+            Some(picked) => self.write(&picked.path, picked.encoding.unwrap_or(self.doc().encoding)),
+            None => false,
+        }
+    }
+
+    pub(super) fn save_all(&mut self) {
+        let back = self.cur;
+        for i in 0..self.docs.len() {
+            if self.doc_modified(i) {
+                self.switch_to(i);
+                if !self.save() {
+                    return; // cancelled: stay on the tab that needs attention
+                }
+            }
+        }
+        self.switch_to(back);
+    }
+
+    /// true = go ahead (saved or discarded), false = user cancelled.
+    pub(super) fn check_save(&mut self) -> bool {
+        if !self.modified() {
+            return true;
+        }
+        let name = self.doc().path.clone().unwrap_or_else(|| "Untitled".into());
+        let msg = format!("Do you want to save changes to {name}?");
+        match dialogs::message_box(self.hwnd, APP_NAME, &msg, &[("&Save", IDYES), ("Do&n't save", IDNO), ("Cancel", IDCANCEL)]) {
+            IDYES => self.save(),
+            IDNO => true,
+            _ => false,
+        }
+    }
+
+    pub(super) fn open(&mut self) {
+        if let Some(picked) = filedlg::open(self.hwnd, self.doc().path.as_deref()) {
+            self.open_path(&picked.path, picked.encoding);
+        }
+    }
+
+    pub(super) fn error(&self, msg: &str) {
+        dialogs::message_box(self.hwnd, APP_NAME, msg, &[("OK", IDOK)]);
+    }
+
+    pub(super) fn print(&mut self, ask: bool) {
+        let content = get_edit_text(self.edit());
+        let title = self.tab_title(self.cur);
+        let s = &self.settings;
+        let job = print::Job { text: &content, title: &title, face: &s.face, point_size: s.point_size, weight: s.weight, italic: s.italic, margins: s.margins };
+        if let Err(e) = print::print(self.hwnd, &job, ask) {
+            self.error(&e);
+        }
+    }
+
+}

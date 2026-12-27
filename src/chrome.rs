@@ -1,0 +1,661 @@
+//! Windows 11 style window chrome, painted by hand in the client area. The tab
+//! strip doubles as the title bar (app icon, tabs, new-tab button, caption
+//! buttons) and a flat menu bar sits under it. This file owns geometry and
+//! pixels; app.rs owns what clicking does.
+
+use crate::theme::{self, Palette};
+use crate::{dialogs, muldiv, wide};
+use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, LoadImageW, DI_NORMAL, HICON, IMAGE_ICON, LR_DEFAULTCOLOR};
+
+/// File, Edit, View, then the settings gear at the far right.
+pub const MENU_COUNT: usize = 4;
+pub const SETTINGS_MENU: usize = 3;
+const MENU_LABELS: [&str; 3] = ["&File", "&Edit", "&View"];
+
+// Geometry at 96 DPI, measured from Windows 11 Notepad.
+const STRIP_H: i32 = 42;
+const TAB_TOP: i32 = 11;
+const TAB_LEFT: i32 = 48;
+const TAB_MAX_W: i32 = 240;
+const TAB_MIN_W: i32 = 100;
+const TAB_RADIUS: i32 = 8;
+const TAB_PAD: i32 = 10;
+const ICON: i32 = 16;
+const ICON_X: i32 = 16;
+const NEW_TAB_W: i32 = 40;
+/// Empty strip kept free for dragging the window, however many tabs are open.
+const DRAG_MIN: i32 = 46;
+const BUTTON_W: i32 = 46;
+const BUTTON_H: i32 = 30;
+const MENU_H: i32 = 32;
+const MENU_X: i32 = 4;
+const MENU_PAD: i32 = 11;
+const MENU_GAP: i32 = 8;
+const MENU_INSET: i32 = 4;
+
+// Segoe Fluent Icons / Segoe MDL2 Assets code points.
+const GLYPH_MIN: u16 = 0xE921;
+const GLYPH_MAX: u16 = 0xE922;
+const GLYPH_RESTORE: u16 = 0xE923;
+const GLYPH_CLOSE: u16 = 0xE8BB;
+const GLYPH_ADD: u16 = 0xE710;
+const GLYPH_SETTINGS: u16 = 0xE713;
+const GLYPH_PLAY: u16 = 0xE768;
+const GLYPH_EDIT: u16 = 0xE70F;
+const GLYPH_OPEN_PANE: u16 = 0xE8A0;
+const GLYPH_CLOSE_PANE: u16 = 0xE89F;
+const GLYPH_LINE_NUMBERS: u16 = 0xE8FD;
+const GLYPH_CODE: u16 = 0xE943;
+const GLYPH_IMAGE: u16 = 0xEB9F;
+const GLYPH_TABLE: u16 = 0xF0E2;
+const GLYPH_NEW_FILE: u16 = 0xE7C3;
+const GLYPH_NEW_FOLDER: u16 = 0xE8F4;
+const GLYPH_COLLAPSE_ALL: u16 = 0xE73F;
+const GLYPH_MORE: u16 = 0xE712;
+const GLYPH_SPLIT_PREVIEW: u16 = 0xE90D;
+/// Sidebar header height at 96 DPI.
+pub const PANE_HDR_H: i32 = 28;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PaneHeaderBtn {
+    NewFile,
+    NewFolder,
+    CollapseAll,
+    More,
+}
+/// The folder pane button at the left end of the menu bar.
+const PANE_W: i32 = 36;
+/// The mode toggle button (Markdown preview/edit or Image view/code/hex).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ModeButton {
+    MarkdownPreview = 0,
+    MarkdownEdit = 1,
+    ViewCode = 2,
+    ViewHex = 3,
+    ViewImage = 4,
+    ViewTable = 5,
+    ViewRaw = 6,
+}
+const PREVIEW_LABELS: [&str; 7] = ["Preview", "Edit", "View code", "View hex", "View image", "Table", "Raw text"];
+const PREVIEW_PAD: i32 = 10;
+const PREVIEW_GAP: i32 = 8;
+const DEFAULT_BTN_LABEL: &str = "Set as default";
+const DEFAULT_BTN_PAD: i32 = 10;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hit {
+    Nothing,
+    Caption,
+    Tab(usize),
+    TabClose(usize),
+    NewTab,
+    Menu(usize),
+    Preview,
+    SplitPreview,
+    LineNumbers,
+    DefaultApp,
+    Pane,
+    Min,
+    Max,
+    Close,
+}
+
+impl Hit {
+    pub fn is_caption_button(self) -> bool {
+        matches!(self, Hit::Min | Hit::Max | Hit::Close)
+    }
+}
+
+pub struct TabView {
+    pub title: String,
+    pub modified: bool,
+}
+
+pub struct Layout {
+    /// (document index, rect) of the tabs that fit.
+    pub tabs: Vec<(usize, RECT)>,
+    pub new_tab: RECT,
+    pub buttons: [RECT; 3],
+    pub menus: [RECT; MENU_COUNT],
+    /// The Markdown preview button, left of line numbers / gear, when it shows and fits.
+    pub preview: Option<RECT>,
+    /// The compact Markdown split-preview toggle button, left of preview.
+    pub split_preview: Option<RECT>,
+    /// The line numbers quick toggle button, left of the gear, when it shows and fits.
+    pub line_numbers: Option<RECT>,
+    /// Subtle Set as default button on the right side of the menu bar.
+    pub default_btn: Option<RECT>,
+    /// The folder pane button, left of File, when it shows.
+    pub pane: Option<RECT>,
+}
+
+pub struct Chrome {
+    dpi: u32,
+    menu_font: HFONT,
+    tab_font: HFONT,
+    glyph_10: HFONT,
+    glyph_12: HFONT,
+    glyph_16: HFONT,
+    icon: HICON,
+    menu_w: [i32; 3],
+    preview_w: [i32; 7],
+    default_btn_w: i32,
+    /// The active tab mode toggle button (Markdown or Image).
+    pub preview: Option<ModeButton>,
+    /// Some(on) shows the compact Markdown split-preview button left of preview.
+    pub split_preview: Option<bool>,
+    /// Subtle Set as default button when Notepad is not the .txt default.
+    pub show_default_btn: bool,
+    /// Some(on) shows the line numbers toggle button (hidden during Markdown preview).
+    pub line_numbers: Option<bool>,
+    /// Some(on) shows the folder pane button; on draws its "close" glyph.
+    /// None hides it: no folder and no saved file, so a click could only ask for a folder.
+    pub pane: Option<bool>,
+    pub hover: Hit,
+    pub pressed: Hit,
+    pub open_menu: Option<usize>,
+    /// Underline menu mnemonics (menu opened from the keyboard).
+    pub show_accel: bool,
+    /// Subtle dot on the settings gear when an update is available; cleared once settings is opened.
+    pub update_dot: bool,
+    first_tab: usize,
+}
+
+fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+    RECT { left, top, right, bottom }
+}
+
+fn contains(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+impl Chrome {
+    pub fn new(dpi: u32) -> Chrome {
+        let null = std::ptr::null_mut();
+        let mut c = Chrome {
+            dpi,
+            menu_font: null,
+            tab_font: null,
+            glyph_10: null,
+            glyph_12: null,
+            glyph_16: null,
+            icon: null,
+            menu_w: [0; 3],
+            preview_w: [0; 7],
+            default_btn_w: 0,
+            preview: None,
+            split_preview: None,
+            show_default_btn: false,
+            line_numbers: None,
+            pane: None,
+            hover: Hit::Nothing,
+            pressed: Hit::Nothing,
+            open_menu: None,
+            show_accel: false,
+            update_dot: false,
+            first_tab: 0,
+        };
+        c.set_dpi(dpi);
+        c
+    }
+
+    fn s(&self, v: i32) -> i32 {
+        muldiv(v, self.dpi as i32, 96)
+    }
+
+    pub fn set_dpi(&mut self, dpi: u32) {
+        self.dpi = dpi;
+        unsafe {
+            for f in [self.menu_font, self.tab_font, self.glyph_10, self.glyph_12, self.glyph_16] {
+                if !f.is_null() {
+                    DeleteObject(f);
+                }
+            }
+            if !self.icon.is_null() {
+                DestroyIcon(self.icon);
+            }
+            self.menu_font = theme::font(theme::ui_face(), 14, dpi);
+            self.tab_font = theme::font(theme::ui_face(), 12, dpi);
+            self.glyph_10 = theme::font(theme::glyph_face(), 10, dpi);
+            self.glyph_12 = theme::font(theme::glyph_face(), 12, dpi);
+            self.glyph_16 = theme::font(theme::glyph_face(), 16, dpi);
+            let px = self.s(ICON);
+            self.icon = LoadImageW(dialogs::hinstance(), 1 as _, IMAGE_ICON, px, px, LR_DEFAULTCOLOR) as HICON;
+
+            let hdc = GetDC(std::ptr::null_mut());
+            let old = SelectObject(hdc, self.menu_font);
+            for (w, label) in self.menu_w.iter_mut().zip(MENU_LABELS) {
+                let t = wide(label);
+                let mut r = rect(0, 0, 0, 0);
+                DrawTextW(hdc, t.as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE);
+                *w = r.right;
+            }
+            for (w, label) in self.preview_w.iter_mut().zip(PREVIEW_LABELS) {
+                let t = wide(label);
+                let mut r = rect(0, 0, 0, 0);
+                DrawTextW(hdc, t.as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE);
+                *w = r.right;
+            }
+            SelectObject(hdc, self.tab_font);
+            {
+                let t = wide(DEFAULT_BTN_LABEL);
+                let mut r = rect(0, 0, 0, 0);
+                DrawTextW(hdc, t.as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                self.default_btn_w = r.right;
+            }
+            SelectObject(hdc, old);
+            ReleaseDC(std::ptr::null_mut(), hdc);
+        }
+    }
+
+    /// Strip + menu bar + the seam under it: where the editor starts.
+    pub fn top_height(&self) -> i32 {
+        self.s(STRIP_H) + self.s(MENU_H) + 1
+    }
+
+    pub fn layout(&mut self, width: i32, count: usize, active: usize) -> Layout {
+        let dpi = self.dpi as i32;
+        let s = move |v| muldiv(v, dpi, 96);
+        let buttons_left = width - 3 * s(BUTTON_W);
+        let room = (buttons_left - s(DRAG_MIN) - s(NEW_TAB_W) - s(TAB_LEFT)).max(s(TAB_MIN_W));
+        let w = (room / count.max(1) as i32).clamp(s(TAB_MIN_W), s(TAB_MAX_W));
+        let fit = ((room / w).max(1) as usize).min(count);
+        // Scroll just enough to keep the active tab in view.
+        if active < self.first_tab {
+            self.first_tab = active;
+        } else if active >= self.first_tab + fit {
+            self.first_tab = active + 1 - fit;
+        }
+        self.first_tab = self.first_tab.min(count - fit);
+        let tabs: Vec<(usize, RECT)> = (0..fit)
+            .map(|k| {
+                let x = s(TAB_LEFT) + k as i32 * w;
+                (self.first_tab + k, rect(x, s(TAB_TOP), x + w, s(STRIP_H)))
+            })
+            .collect();
+        let end = s(TAB_LEFT) + fit as i32 * w;
+        let new_tab = rect(end + s(4), s(TAB_TOP) + s(1), end + s(36), s(STRIP_H) - s(2));
+        let buttons = [0, 1, 2].map(|k| rect(buttons_left + k * s(BUTTON_W), 0, buttons_left + (k + 1) * s(BUTTON_W), s(BUTTON_H)));
+        let (y0, y1) = (s(STRIP_H) + s(MENU_INSET), s(STRIP_H) + s(MENU_H) - s(MENU_INSET));
+        let mut menus = [rect(0, 0, 0, 0); MENU_COUNT];
+        let pane = self.pane.map(|_| rect(s(MENU_X), y0, s(MENU_X) + s(PANE_W), y1));
+        let mut x = pane.map_or(s(MENU_X), |r| r.right + s(MENU_GAP));
+        for (m, text_w) in menus.iter_mut().zip(self.menu_w) {
+            let w = text_w + 2 * s(MENU_PAD);
+            *m = rect(x, y0, x + w, y1);
+            x += w + s(MENU_GAP);
+        }
+        menus[SETTINGS_MENU] = rect(width - s(44), y0, width - s(8), y1);
+        let line_numbers = self.line_numbers.and_then(|_| {
+            let right = menus[SETTINGS_MENU].left - s(MENU_GAP);
+            let w = s(PANE_W);
+            (right - w > menus[SETTINGS_MENU - 1].right + s(MENU_GAP)).then(|| rect(right - w, y0, right, y1))
+        });
+        let preview = self.preview.and_then(|mode| {
+            let w = 2 * s(PREVIEW_PAD) + s(ICON) + s(PREVIEW_GAP) + self.preview_w[mode as usize];
+            let anchor = line_numbers.map_or(menus[SETTINGS_MENU].left, |r| r.left);
+            let right = anchor - s(MENU_GAP);
+            (right - w > menus[SETTINGS_MENU - 1].right + s(MENU_GAP)).then(|| rect(right - w, y0, right, y1))
+        });
+        let split_preview = self.split_preview.and_then(|_| {
+            let anchor = preview.or(line_numbers).map_or(menus[SETTINGS_MENU].left, |r| r.left);
+            let right = anchor - s(MENU_GAP);
+            let w = s(PANE_W);
+            (right - w > menus[SETTINGS_MENU - 1].right + s(MENU_GAP)).then(|| rect(right - w, y0, right, y1))
+        });
+        let default_btn = self.show_default_btn.then(|| {
+            let w = 2 * s(DEFAULT_BTN_PAD) + self.default_btn_w;
+            let anchor = split_preview.or(preview).or(line_numbers).map_or(menus[SETTINGS_MENU].left, |r| r.left);
+            let right = anchor - s(MENU_GAP);
+            (right - w > menus[SETTINGS_MENU - 1].right + s(MENU_GAP)).then(|| rect(right - w, y0, right, y1))
+        }).flatten();
+        Layout { tabs, new_tab, buttons, menus, preview, split_preview, line_numbers, default_btn, pane }
+    }
+
+    fn tab_close_rect(&self, tab: &RECT) -> RECT {
+        let cx = tab.right - self.s(22);
+        let cy = (tab.top + tab.bottom) / 2;
+        let h = self.s(12);
+        rect(cx - h, cy - h, cx + h, cy + h)
+    }
+
+    pub fn hit(&self, l: &Layout, x: i32, y: i32) -> Hit {
+        for (r, hit) in l.buttons.iter().zip([Hit::Min, Hit::Max, Hit::Close]) {
+            if contains(r, x, y) {
+                return hit;
+            }
+        }
+        if y < self.s(STRIP_H) {
+            for &(i, r) in &l.tabs {
+                if contains(&r, x, y) {
+                    return if contains(&self.tab_close_rect(&r), x, y) { Hit::TabClose(i) } else { Hit::Tab(i) };
+                }
+            }
+            if contains(&l.new_tab, x, y) {
+                return Hit::NewTab;
+            }
+            return Hit::Caption;
+        }
+        if l.split_preview.is_some_and(|r| contains(&r, x, y)) {
+            return Hit::SplitPreview;
+        }
+        if l.preview.is_some_and(|r| contains(&r, x, y)) {
+            return Hit::Preview;
+        }
+        if l.line_numbers.is_some_and(|r| contains(&r, x, y)) {
+            return Hit::LineNumbers;
+        }
+        if l.default_btn.is_some_and(|r| contains(&r, x, y)) {
+            return Hit::DefaultApp;
+        }
+        if l.pane.is_some_and(|r| contains(&r, x, y)) {
+            return Hit::Pane;
+        }
+        for (i, r) in l.menus.iter().enumerate() {
+            if contains(r, x, y) {
+                return Hit::Menu(i);
+            }
+        }
+        Hit::Nothing
+    }
+
+    /// Paint the whole chrome band (strip + menu bar + seam), double-buffered.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint(&self, hdc: HDC, l: &Layout, width: i32, tabs: &[TabView], active: usize, window_active: bool, maximized: bool) {
+        let p = theme::palette();
+        let h = self.top_height();
+        unsafe {
+            let mem = CreateCompatibleDC(hdc);
+            let bmp = CreateCompatibleBitmap(hdc, width, h);
+            let old_bmp = SelectObject(mem, bmp);
+            SetBkMode(mem, TRANSPARENT as i32);
+
+            let strip_h = self.s(STRIP_H);
+            theme::fill(mem, &rect(0, 0, width, strip_h), p.strip);
+            theme::fill(mem, &rect(0, strip_h, width, h - 1), p.surface);
+            theme::fill(mem, &rect(0, h - 1, width, h), p.line);
+
+            let ic = self.s(ICON);
+            let iy = (self.s(TAB_TOP) + strip_h - ic) / 2;
+            DrawIconEx(mem, self.s(ICON_X), iy, self.icon, ic, ic, 0, std::ptr::null_mut(), DI_NORMAL);
+
+            self.paint_tabs(mem, l, tabs, active, p);
+
+            if self.hover == Hit::NewTab {
+                theme::round_rect(mem, l.new_tab, self.s(4), false, p.tab_hover, p.strip);
+            }
+            glyph(mem, self.glyph_12, GLYPH_ADD, &l.new_tab, p.text);
+
+            let glyphs = [GLYPH_MIN, if maximized { GLYPH_RESTORE } else { GLYPH_MAX }, GLYPH_CLOSE];
+            for (k, (r, hit)) in l.buttons.iter().zip([Hit::Min, Hit::Max, Hit::Close]).enumerate() {
+                let close = k == 2;
+                let mut fg = if window_active { p.text } else { p.text_inactive };
+                if self.pressed == hit {
+                    theme::fill(mem, r, if close { p.close_pressed } else { p.caption_pressed });
+                    fg = if close { p.close_text } else { p.text };
+                } else if self.hover == hit {
+                    theme::fill(mem, r, if close { p.close_hover } else { p.caption_hover });
+                    fg = if close { p.close_text } else { p.text };
+                }
+                glyph(mem, self.glyph_10, glyphs[k], r, fg);
+            }
+
+            for (i, r) in l.menus.iter().enumerate() {
+                let bg = if self.open_menu == Some(i) {
+                    theme::round_rect(mem, *r, self.s(4), false, p.pressed, p.surface);
+                    p.pressed
+                } else if self.hover == Hit::Menu(i) {
+                    theme::round_rect(mem, *r, self.s(4), false, p.hover, p.surface);
+                    p.hover
+                } else {
+                    p.surface
+                };
+                if i == SETTINGS_MENU {
+                    glyph(mem, self.glyph_16, GLYPH_SETTINGS, r, p.text);
+                    if self.update_dot {
+                        let scale = self.dpi as f32 / 96.0;
+                        let cx = (r.left + r.right) as f32 / 2.0 + 8.5 * scale;
+                        let cy = (r.top + r.bottom) as f32 / 2.0 - 6.5 * scale;
+                        theme::circle(mem, cx, cy, 3.0 * scale, p.accent, bg);
+                    }
+                } else {
+                    let flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE | if self.show_accel { 0 } else { DT_HIDEPREFIX };
+                    text(mem, self.menu_font, MENU_LABELS[i], r, p.text, flags);
+                }
+            }
+
+            if let (Some(r), Some(on)) = (l.pane, self.pane) {
+                if self.pressed == Hit::Pane {
+                    theme::round_rect(mem, r, self.s(4), false, p.pressed, p.surface);
+                } else if self.hover == Hit::Pane {
+                    theme::round_rect(mem, r, self.s(4), false, p.hover, p.surface);
+                }
+                glyph(mem, self.glyph_16, if on { GLYPH_CLOSE_PANE } else { GLYPH_OPEN_PANE }, &r, p.text);
+            }
+
+            if let (Some(r), Some(on)) = (l.line_numbers, self.line_numbers) {
+                if self.pressed == Hit::LineNumbers {
+                    theme::round_rect(mem, r, self.s(4), false, p.pressed, p.surface);
+                } else if self.hover == Hit::LineNumbers || on {
+                    theme::round_rect(mem, r, self.s(4), false, p.hover, p.surface);
+                }
+                glyph(mem, self.glyph_16, GLYPH_LINE_NUMBERS, &r, if on { p.accent } else { p.text });
+            }
+
+            if let (Some(r), Some(on)) = (l.split_preview, self.split_preview) {
+                if self.pressed == Hit::SplitPreview {
+                    theme::round_rect(mem, r, self.s(4), false, p.pressed, p.surface);
+                } else if self.hover == Hit::SplitPreview || on {
+                    theme::round_rect(mem, r, self.s(4), false, p.hover, p.surface);
+                }
+                glyph(mem, self.glyph_16, GLYPH_SPLIT_PREVIEW, &r, if on { p.accent } else { p.text });
+            }
+
+            if let (Some(r), Some(mode)) = (l.preview, self.preview) {
+                if self.pressed == Hit::Preview {
+                    theme::round_rect(mem, r, self.s(4), false, p.pressed, p.surface);
+                } else if self.hover == Hit::Preview {
+                    theme::round_rect(mem, r, self.s(4), false, p.hover, p.surface);
+                }
+                let icon = rect(r.left + self.s(PREVIEW_PAD), r.top, r.left + self.s(PREVIEW_PAD) + self.s(ICON), r.bottom);
+                let g = match mode {
+                    ModeButton::MarkdownPreview => GLYPH_PLAY,
+                    ModeButton::MarkdownEdit => GLYPH_EDIT,
+                    ModeButton::ViewCode | ModeButton::ViewHex | ModeButton::ViewRaw => GLYPH_CODE,
+                    ModeButton::ViewTable => GLYPH_TABLE,
+                    ModeButton::ViewImage => GLYPH_IMAGE,
+                };
+                glyph(mem, self.glyph_12, g, &icon, p.text);
+                let label = rect(icon.right + self.s(PREVIEW_GAP), r.top, r.right, r.bottom);
+                text(mem, self.menu_font, PREVIEW_LABELS[mode as usize], &label, p.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+            if let Some(r) = l.default_btn {
+                let fg = if self.pressed == Hit::DefaultApp {
+                    theme::round_rect(mem, r, self.s(4), false, p.pressed, p.surface);
+                    p.text
+                } else if self.hover == Hit::DefaultApp {
+                    theme::round_rect(mem, r, self.s(4), false, p.hover, p.surface);
+                    p.text
+                } else {
+                    p.text_inactive
+                };
+                text(mem, self.tab_font, DEFAULT_BTN_LABEL, &r, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+
+            BitBlt(hdc, 0, 0, width, h, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old_bmp);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+        }
+    }
+
+    pub fn pane_header_height(&self) -> i32 {
+        self.s(PANE_HDR_H)
+    }
+
+    pub fn pane_header_buttons(&self, header: &RECT) -> [(PaneHeaderBtn, RECT); 4] {
+        let sz = self.s(22);
+        let gap = self.s(2);
+        let pad_r = self.s(4);
+        let y0 = header.top + ((header.bottom - header.top) - sz) / 2;
+        let y1 = y0 + sz;
+        let btns = [PaneHeaderBtn::More, PaneHeaderBtn::CollapseAll, PaneHeaderBtn::NewFolder, PaneHeaderBtn::NewFile];
+        let mut right = header.right - pad_r;
+        let mut out = [(PaneHeaderBtn::NewFile, rect(0, 0, 0, 0)); 4];
+        for (i, b) in btns.iter().enumerate() {
+            let r = rect(right - sz, y0, right, y1);
+            out[3 - i] = (*b, r);
+            right = r.left - gap;
+        }
+        out
+    }
+
+    pub fn pane_header_hit(&self, header: &RECT, x: i32, y: i32) -> Option<PaneHeaderBtn> {
+        if !contains(header, x, y) {
+            return None;
+        }
+        self.pane_header_buttons(header).into_iter().find(|(_, r)| contains(r, x, y)).map(|(b, _)| b)
+    }
+
+    pub fn paint_pane_header(&self, hdc: HDC, header: &RECT, title: &str, hover: Option<PaneHeaderBtn>, pressed: Option<PaneHeaderBtn>) {
+        let w = header.right - header.left;
+        let h = header.bottom - header.top;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let p = theme::palette();
+        let local = rect(0, 0, w, h);
+        unsafe {
+            let mem = CreateCompatibleDC(hdc);
+            let bmp = CreateCompatibleBitmap(hdc, w, h);
+            let old_bmp = SelectObject(mem, bmp);
+            SetBkMode(mem, TRANSPARENT as i32);
+            theme::fill(mem, &local, p.surface);
+            theme::fill(mem, &rect(0, h - 1, w, h), p.line);
+
+            let btns = self.pane_header_buttons(&local);
+            let title_r = rect(self.s(10), 0, (btns[0].1.left - self.s(4)).max(self.s(10)), h - 1);
+            text(mem, self.tab_font, title, &title_r, p.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+            for (btn, r) in btns {
+                if r.left < self.s(10) {
+                    continue;
+                }
+                if pressed == Some(btn) {
+                    theme::round_rect(mem, r, self.s(4), false, p.pressed, p.surface);
+                } else if hover == Some(btn) {
+                    theme::round_rect(mem, r, self.s(4), false, p.hover, p.surface);
+                }
+                let g = match btn {
+                    PaneHeaderBtn::NewFile => GLYPH_NEW_FILE,
+                    PaneHeaderBtn::NewFolder => GLYPH_NEW_FOLDER,
+                    PaneHeaderBtn::CollapseAll => GLYPH_COLLAPSE_ALL,
+                    PaneHeaderBtn::More => GLYPH_MORE,
+                };
+                let fg = if hover == Some(btn) || pressed == Some(btn) { p.text } else { p.text_secondary };
+                glyph(mem, self.glyph_12, g, &r, fg);
+            }
+
+            BitBlt(hdc, header.left, header.top, w, h, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old_bmp);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+        }
+    }
+
+    fn paint_tabs(&self, hdc: HDC, l: &Layout, tabs: &[TabView], active: usize, p: &Palette) {
+        let hovered_tab = match self.hover {
+            Hit::Tab(i) | Hit::TabClose(i) => Some(i),
+            _ => None,
+        };
+        for (k, &(i, r)) in l.tabs.iter().enumerate() {
+            let is_active = i == active;
+            let hovered = hovered_tab == Some(i);
+            let bg = if is_active {
+                theme::round_rect(hdc, r, self.s(TAB_RADIUS), true, p.surface, p.strip);
+                let inset = self.s(suite_tokens::ink_tab::INSET as i32);
+                let thick = self.s(suite_tokens::ink_tab::THICKNESS as i32).max(2);
+                let ink_rc = rect(r.left + inset, r.bottom - thick, r.right - inset, r.bottom);
+                theme::fill(hdc, &ink_rc, p.accent);
+                p.surface
+            } else if hovered {
+                let hr = rect(r.left + self.s(2), r.top + self.s(2), r.right - self.s(2), r.bottom - self.s(4));
+                theme::round_rect(hdc, hr, self.s(6), false, p.tab_hover, p.strip);
+                p.tab_hover
+            } else {
+                // Thin divider between two resting tabs.
+                let next = l.tabs.get(k + 1).map(|t| t.0);
+                if next.is_some_and(|n| n != active && Some(n) != hovered_tab) {
+                    let y = (r.top + r.bottom) / 2;
+                    theme::fill(hdc, &rect(r.right - 1, y - self.s(8), r.right, y + self.s(8)), p.separator);
+                }
+                p.strip
+            };
+            let Some(tab) = tabs.get(i) else { continue };
+            let close = self.tab_close_rect(&r);
+            let title = rect(r.left + self.s(TAB_PAD), r.top, close.left - self.s(2), r.bottom);
+            let fg = if is_active { p.text } else { p.text_secondary };
+            text(hdc, self.tab_font, &tab.title, &title, fg, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if tab.modified && !hovered {
+                let (cx, cy) = ((close.left + close.right) as f32 / 2.0, (close.top + close.bottom) as f32 / 2.0);
+                theme::circle(hdc, cx, cy, 3.25 * self.dpi as f32 / 96.0, p.text_secondary, bg);
+            } else if is_active || hovered {
+                if self.hover == Hit::TabClose(i) {
+                    let cr = rect(close.left + self.s(2), close.top + self.s(2), close.right - self.s(2), close.bottom - self.s(2));
+                    theme::round_rect(hdc, cr, self.s(4), false, p.hover, bg);
+                }
+                glyph(hdc, self.glyph_10, GLYPH_CLOSE, &close, fg);
+            }
+        }
+    }
+}
+
+fn text(hdc: HDC, font: HFONT, s: &str, r: &RECT, color: u32, flags: u32) {
+    let t: Vec<u16> = s.encode_utf16().collect();
+    if t.is_empty() {
+        return; // an empty Vec's pointer is dangling; DrawText may still touch it
+    }
+    unsafe {
+        let old = SelectObject(hdc, font);
+        SetTextColor(hdc, color);
+        let mut rc = *r;
+        DrawTextW(hdc, t.as_ptr(), t.len() as i32, &mut rc, flags);
+        SelectObject(hdc, old);
+    }
+}
+
+fn glyph(hdc: HDC, font: HFONT, code: u16, r: &RECT, color: u32) {
+    unsafe {
+        let old = SelectObject(hdc, font);
+        SetTextColor(hdc, color);
+        let mut rc = *r;
+        DrawTextW(hdc, &code, 1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(hdc, old);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_header_buttons_are_ordered_and_hit_tested() {
+        let c = Chrome::new(96);
+        let hdr = rect(0, 74, 240, 74 + c.pane_header_height());
+        let btns = c.pane_header_buttons(&hdr);
+        assert_eq!(btns[0].0, PaneHeaderBtn::NewFile);
+        assert_eq!(btns[1].0, PaneHeaderBtn::NewFolder);
+        assert_eq!(btns[2].0, PaneHeaderBtn::CollapseAll);
+        assert_eq!(btns[3].0, PaneHeaderBtn::More);
+        for w in btns.windows(2) {
+            assert!(w[0].1.right < w[1].1.left);
+        }
+        for (btn, r) in btns {
+            assert_eq!(c.pane_header_hit(&hdr, (r.left + r.right) / 2, (r.top + r.bottom) / 2), Some(btn));
+        }
+        assert_eq!(c.pane_header_hit(&hdr, 10, 88), None);
+        assert_eq!(c.pane_header_hit(&hdr, 200, 10), None);
+    }
+}

@@ -1,0 +1,4360 @@
+//! Main window: tabs, menus, edit controls, commands. Behavior follows
+//! docs/WIN10-NOTEPAD-SPEC.md; the look (custom title bar with tabs, flat menu
+//! bar, status bar) follows Windows 11 Notepad and is drawn by chrome.rs.
+
+mod files;
+mod find;
+use find::*;
+mod folder;
+mod paint;
+
+use crate::quick_open;
+use crate::chrome::{self, Chrome, Hit, Layout, ModeButton, TabView, MENU_COUNT, SETTINGS_MENU};
+use crate::dialogs::{self, Template, BUTTON, EDIT, LABEL_OFFSET};
+use crate::encoding::{self, Encoding};
+use crate::explorer::{self, Explorer};
+use crate::settings::{self, Settings};
+use crate::status::{self, Status};
+use crate::gutter::{self, Gutter};
+use crate::{assoc, docx_view, filedlg, gate, image_view, json, jumplist, lines, markdown, muldiv, pdf_view, preview, print, session, syntax, table_view, text, theme, undo, update, wide};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Storage::FileSystem::{ReplaceFileW, REPLACEFILE_IGNORE_MERGE_ERRORS};
+use windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable;
+use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows_sys::Win32::UI::Controls::Dialogs::{ChooseFontW, CF_ENABLEHOOK, CF_INITTOLOGFONTSTRUCT, CF_NOVERTFONTS, CF_SCREENFONTS, CHOOSEFONTW};
+use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, VK_DOWN,
+    GetKeyState, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_SHIFT,
+};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, PathCompactPathExW, SetWindowSubclass, HDROP};
+use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+pub const APP_NAME: &str = "Notepad";
+
+// Menu commands.
+const IDM_NEW: u16 = 1;
+const IDM_NEW_WINDOW: u16 = 2;
+const IDM_OPEN: u16 = 3;
+const IDM_SAVE: u16 = 4;
+const IDM_SAVE_AS: u16 = 5;
+const IDM_PAGE_SETUP: u16 = 6;
+const IDM_PRINT: u16 = 7;
+const IDM_EXIT: u16 = 8;
+const IDM_SAVE_ALL: u16 = 9;
+const IDM_CLOSE_TAB: u16 = 10;
+const IDM_CLOSE_WINDOW: u16 = 11;
+const IDM_NEXT_TAB: u16 = 12;
+const IDM_PREV_TAB: u16 = 13;
+const IDM_UNDO: u16 = 16;
+const IDM_CUT: u16 = 17;
+const IDM_COPY: u16 = 18;
+const IDM_PASTE: u16 = 19;
+const IDM_DELETE: u16 = 20;
+const IDM_FIND: u16 = 21;
+const IDM_FIND_NEXT: u16 = 22;
+const IDM_FIND_PREV: u16 = 23;
+const IDM_REPLACE: u16 = 24;
+const IDM_GOTO: u16 = 25;
+const IDM_SELECT_ALL: u16 = 26;
+const IDM_TIME_DATE: u16 = 27;
+const IDM_REDO: u16 = 28;
+const IDM_DUPLICATE: u16 = 29;
+const IDM_FORMAT_JSON: u16 = 30;
+const IDM_WRAP: u16 = 32;
+const IDM_FONT: u16 = 33;
+const IDM_ZOOM_IN: u16 = 40;
+const IDM_ZOOM_OUT: u16 = 41;
+const IDM_ZOOM_RESET: u16 = 42;
+const IDM_STATUS_BAR: u16 = 43;
+const IDM_DARK: u16 = 44;
+const IDM_ABOUT: u16 = 48;
+const IDM_CHECK_UPDATES: u16 = 49;
+const IDM_AUTO_UPDATES: u16 = 50;
+const IDM_IMPORT_PINS: u16 = 51;
+const IDM_PIN: u16 = 52;
+const IDM_CLEAR_RECENT: u16 = 53;
+const IDM_PREVIEW: u16 = 54;
+const IDM_OPEN_FOLDER: u16 = 55;
+/// View › Folder pane and the menu-bar button: show or hide.
+const IDM_FOLDER_PANE: u16 = 56;
+/// Ctrl+Shift+E: show the pane, then focus it, then hide it.
+const IDM_FOLDER_PANE_KEY: u16 = 57;
+const IDM_AUTO_FORMAT_JSON: u16 = 58;
+const IDM_SYNTAX: u16 = 59;
+const IDM_FOLLOW_TAIL: u16 = 60;
+const IDM_QUICK_OPEN: u16 = 61;
+const IDM_LINE_NUMBERS: u16 = 62;
+const IDM_FILE_ASSOC: u16 = 63;
+const IDM_SET_DEFAULT: u16 = 64;
+const IDM_REVEAL_FILE: u16 = 65;
+const IDM_RESTORE_SESSION: u16 = 66;
+const IDM_SPLIT_PREVIEW: u16 = 67;
+/// File › Recent files: IDM_RECENT + index into settings::recent().
+const IDM_RECENT: u16 = 100;
+
+const EDIT_ID: usize = 15;
+const PREVIEW_ID: usize = 14;
+const TREE_ID: usize = 13;
+/// Folder pane geometry at 96 DPI: the splitter, the narrowest pane, and the
+/// window width under which the pane hides.
+const SPLIT_W: i32 = 5;
+const PANE_MIN: i32 = 160;
+const PANE_HIDE_BELOW: i32 = 520;
+const MD_PANE_MIN: i32 = 180;
+const MD_SPLIT_HIDE_BELOW: i32 = 380;
+/// Editor text inset at 96 DPI (Windows 11 Notepad: 16 px left and top).
+const EDIT_PAD: i32 = 16;
+/// The padding around GitHub's rendered Markdown.
+const PREVIEW_PAD: i32 = 32;
+/// Renders the preview again after its width stops changing.
+const PREVIEW_TIMER: usize = 7;
+/// Polls the active tab's file while Follow tail is enabled.
+const TAIL_TIMER: usize = 8;
+/// Debounces background session & unsaved buffer snapshots.
+const SESSION_TIMER: usize = 9;
+/// Debounces live Markdown split-preview updates while typing.
+const LIVE_PREVIEW_TIMER: usize = 10;
+
+// Edit control extensions (Windows 10 1809+, commctrl.h ECM_FIRST = 0x1500).
+const EM_SETEXTENDEDSTYLE: u32 = 0x150A;
+const EM_SETENDOFLINE: u32 = 0x150C;
+const EM_GETENDOFLINE: u32 = 0x150D;
+const EM_GETCARETINDEX: u32 = 0x1512;
+const EM_FILELINEFROMCHAR: u32 = 0x1513;
+const EM_FILELINEINDEX: u32 = 0x1514;
+const EM_GETFILELINECOUNT: u32 = 0x1517;
+const EM_GETZOOM: u32 = 0x04E0;
+const EM_SETZOOM: u32 = 0x04E1;
+const EM_SETREADONLY: u32 = 0x00CF;
+const ES_EX_ALLOWEOL_ALL: usize = 0x3;
+const ES_EX_CONVERT_EOL_ON_PASTE: usize = 0x4;
+const ES_EX_ZOOMABLE: usize = 0x10;
+const EC_ENDOFLINE_DETECTFROMCONTENT: usize = 0;
+const EC_ENDOFLINE_CRLF: usize = 1;
+
+const MAX_FILE: u64 = 1 << 30;
+
+/// A clicked preview link, posted to ourselves: LPARAM = Box<String> (the URL).
+/// Opening a tab inside RichEdit's own click notification is not safe.
+const WM_OPEN_LINK: u32 = WM_APP + 3;
+/// A folder pane action, posted out of the tree's notification: LPARAM = Box<explorer::Action>.
+const WM_FOLDER_ACTION: u32 = WM_APP + 6;
+/// Deferred external-file-change check posted from WM_ACTIVATEAPP.
+const WM_CHECK_EXTERNAL: u32 = WM_APP + 7;
+
+// Find / Replace dialog control ids.
+const IDC_FIND_TEXT: u16 = 1152;
+const IDC_REPLACE_TEXT: u16 = 1153;
+const IDC_MATCH_CASE: u16 = 1041;
+const IDC_WRAP_AROUND: u16 = 1042;
+const IDC_UP: u16 = 1056;
+const IDC_DOWN: u16 = 1057;
+const IDC_REPLACE_ONE: u16 = 1024;
+const IDC_REPLACE_ALL: u16 = 1025;
+
+/// One tab: its own edit control (so undo stays per tab), file and encoding.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DocKind {
+    Text,
+    Markdown,
+    Rtf,
+    Docx,
+    Csv,
+    Spreadsheet,
+    Zip,
+    Pdf,
+    Image(image_view::ImageKind),
+}
+
+pub(crate) fn route_doc_kind(path: &str) -> DocKind {
+    if let Some(k) = image_view::detect(path) {
+        return DocKind::Image(k);
+    }
+    if pdf_view::is_pdf(path) {
+        return DocKind::Pdf;
+    }
+    if table_view::is_csv_tsv(path) {
+        return DocKind::Csv;
+    }
+    if table_view::is_spreadsheet(path) {
+        return DocKind::Spreadsheet;
+    }
+    if table_view::is_zip(path) {
+        return DocKind::Zip;
+    }
+    if preview::is_rtf(path) {
+        return DocKind::Rtf;
+    }
+    if docx_view::is_docx(path) {
+        return DocKind::Docx;
+    }
+    if markdown::is_markdown(path) {
+        return DocKind::Markdown;
+    }
+    DocKind::Text
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum PreviewMode {
+    #[default]
+    Off,
+    Full,
+    Split,
+}
+
+struct Doc {
+    edit: HWND,
+    kind: DocKind,
+    preview_mode: PreviewMode,
+    /// The RichEdit preview (Markdown, RTF, or DOCX) while this tab shows it, else null.
+    preview: HWND,
+    image_view: HWND,
+    image_kind: Option<image_view::ImageKind>,
+    table_view: HWND,
+    pdf_view: HWND,
+    docx_doc: Option<docx_lite::Document>,
+    image_hex_readonly: bool,
+    binary_readonly: bool,
+    gate: HWND,
+    pending_gate: Option<(String, Option<Encoding>, gate::GateKind)>,
+    large_mode: bool,
+    path: Option<String>,
+    encoding: Encoding,
+    zoom: i32,
+    /// The preview's `<details>` blocks that the user toggled (opened or closed).
+    details: Vec<u32>,
+    /// A copy of the editor text, kept current at each EN_CHANGE. The diff
+    /// against it gives each change to `hist`, and line commands read it.
+    shadow: Vec<u16>,
+    hist: undo::History,
+    /// The bracket at the caret and its partner, outlined in the editor.
+    brackets: Option<(usize, usize)>,
+    /// Last seen (mtime, len) on disk when loaded or saved, for change detection.
+    disk_stamp: Option<(std::time::SystemTime, u64)>,
+    /// Watch the file on disk and auto-reload to the bottom when it changes.
+    follow_tail: bool,
+    /// Monotonic edit revision; invalidates the viewport span cache.
+    rev: u64,
+    /// Stable ID for session buffer snapshots (`buf-<id>.u16`).
+    buf_id: u64,
+    /// Last `rev` written to disk as a session buffer snapshot.
+    saved_buf_rev: Option<u64>,
+}
+
+/// Where `capture` puts the change that it found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// A change of the user: a new undo step.
+    Record,
+    /// Undo took a step back: the change becomes a redo step.
+    Undone,
+    /// Redo took a step back: the change becomes an undo step.
+    Redone,
+}
+
+/// Menu-bar keyboard/mouse navigation while a popup is open. Written by the
+/// message hook and WM_MENUSELECT *during* TrackPopupMenuEx, so it lives
+/// outside App: `track_menu` holds `&mut self` across that call, and the
+/// optimizer may assume nothing else changes `self` meanwhile (it did, in release).
+#[derive(Default, Clone, Copy)]
+struct MenuNav {
+    current: usize,
+    next: Option<usize>,
+    from_keyboard: bool,
+    /// The highlighted item opens a submenu (Right should open it, not switch).
+    on_popup_item: bool,
+    /// Focus is inside a submenu (Left should close it, not switch).
+    in_submenu: bool,
+}
+
+thread_local! {
+    static NAV: std::cell::Cell<MenuNav> = std::cell::Cell::new(MenuNav::default());
+    /// `fit_scrollbars` is running. Out of App for the same reason as NAV: it is
+    /// read by a re-entrant call while the outer one holds `&mut self`.
+    static FITTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `confirm_close_all` is prompting. A second close request (taskbar, a queued
+    /// Ctrl+Shift+W) reaches us through the prompt's message loop.
+    static CLOSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A method that holds `&mut self` changes the editor text and captures the
+    /// change itself: EN_CHANGE must not change the Doc meanwhile (see NAV).
+    static SUPPRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A typed character on its way into the editor: (selection start, end,
+    /// text length, character) from before it. The control replaces the
+    /// selection with the character, so `capture` needs no diff (2 ms at 5 MB).
+    static TYPED: std::cell::Cell<Option<(usize, usize, usize, u16)>> = const { std::cell::Cell::new(None) };
+    /// A colored editor runs a message with redraw off (`quiet`); nested
+    /// messages run inside it as they are.
+    static QUIET: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The editor sent EN_CHANGE inside `quiet`: with word wrap on, a change
+    /// of the same length (a selection replaced) can still move the wrap below.
+    static EDITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn nav() -> MenuNav {
+    NAV.with(|n| n.get())
+}
+
+fn update_nav(f: impl FnOnce(&mut MenuNav)) {
+    NAV.with(|n| {
+        let mut v = n.get();
+        f(&mut v);
+        n.set(v);
+    });
+}
+
+pub struct App {
+    pub hwnd: HWND,
+    docs: Vec<Doc>,
+    cur: usize,
+    pub status: Status,
+    pub find_dlg: HWND,
+    find_is_replace: bool,
+    font: HFONT,
+    dpi: u32,
+    pub settings: Settings,
+    chrome: Chrome,
+    menus: [HMENU; MENU_COUNT],
+    /// File › Recent files, filled each time it opens (init_menu).
+    recent_menu: HMENU,
+    window_active: bool,
+    tracking_mouse: bool,
+    /// Scrollbars the active editor needs (vertical, horizontal); the rest are
+    /// pushed under the window edge / status bar, as Windows 11 shows none at rest.
+    bars: (bool, bool),
+    shown_title: String,
+    hook: HWINEVENTHOOK,
+    pub accel: HACCEL,
+    pub global_accel: HACCEL,
+    /// The bracket outlines last drawn (client coordinates of the editor), and
+    /// the scroll position then (first visible line, horizontal position).
+    bracket_rects: [Option<RECT>; 2],
+    bracket_scroll: (isize, i32),
+    gutter: Gutter,
+    explorer: Explorer,
+    /// Dragging the pane splitter: (pointer x minus pane width at press, current physical width, starting logical width).
+    split_drag: Option<(i32, i32, i32)>,
+    /// Pointer is hovering over the folder pane splitter.
+    split_hover: bool,
+    /// Dragging the Markdown split-preview divider: (pointer x minus split_x at press, current permille).
+    md_split_drag: Option<(i32, i32)>,
+    /// Pointer is hovering over the Markdown split-preview divider.
+    md_split_hover: bool,
+    /// Sidebar header button hover & press states.
+    pane_hdr_hover: Option<chrome::PaneHeaderBtn>,
+    pane_hdr_pressed: Option<chrome::PaneHeaderBtn>,
+    /// Dragging a file out of the folder pane.
+    drag_file: Option<std::path::PathBuf>,
+    /// The tab path the pane last showed in bold (None = show it again).
+    revealed: Option<Option<String>>,
+    /// The focus was in the folder pane when the window was deactivated.
+    tree_had_focus: bool,
+    /// The editor font scaled to the editor's zoom, for the syntax colors, and
+    /// what it was made for (base font, zoom numerator, denominator).
+    syn_font: HFONT,
+    syn_key: (usize, i32, i32),
+    /// The memory bitmap of the colored paint: DC, bitmap, width, height.
+    paint_buf: (HDC, HBITMAP, i32, i32),
+    /// The editor in which an IME composition runs: it paints plain meanwhile.
+    /// An editor, not a flag: a tab switch during a composition must not
+    /// leave the other tabs plain.
+    composing: HWND,
+    /// The last editor paint was colored.
+    colored_painted: bool,
+    /// The line height and the y of the first visible line at the last colored paint.
+    paint_line: (i32, i32),
+    /// Re-entrancy guard while the external-change reload prompt is open.
+    prompting_reload: bool,
+    /// Cached viewport syntax spans (O(1) hit on unchanged repaints).
+    span_cache: syntax::SpanCache,
+    /// Reusable scratch buffers for colored painting (0 allocs per steady paint).
+    paint_vs: Vec<usize>,
+    paint_xs: Vec<i32>,
+    paint_dx: Vec<i32>,
+    /// A newer release was found; shows a subtle dot on Settings › Check for updates.
+    update_available: bool,
+    /// Cached premultiplied ARGB dot bitmap attached to IDM_CHECK_UPDATES.
+    update_dot_bmp: HBITMAP,
+    /// Directory for session manifest & buffer snapshots.
+    session_dir: std::path::PathBuf,
+    /// Exclusive lock held by the primary window for session ownership.
+    session_lock: Option<session::SessionLock>,
+    /// Next unique tab buffer ID.
+    next_buf_id: u64,
+    /// Pending session snapshot needs flushing.
+    session_dirty: bool,
+    /// Suppresses scheduling saves while restoring tabs at startup.
+    restoring_session: bool,
+}
+
+static mut APP: *mut App = std::ptr::null_mut();
+
+/// The single UI-thread app state (one main window per process).
+pub fn app() -> &'static mut App {
+    unsafe { &mut *APP }
+}
+
+pub fn try_app() -> Option<&'static mut App> {
+    unsafe { APP.as_mut() }
+}
+
+pub fn create(cmd_show: i32, args: &text::Args) -> Option<()> {
+    unsafe {
+        let settings = Settings::load();
+        theme::set_app_dark(settings.dark);
+        let hinst = dialogs::hinstance();
+        let class = wide(APP_NAME);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinst,
+            hIcon: LoadIconW(hinst, 1 as _),
+            hIconSm: LoadImageW(hinst, 1 as _, IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR) as HICON,
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            lpszClassName: class.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        RegisterClassExW(&wc);
+
+        let (menus, recent_menu) = build_menus();
+        let a = Box::new(App {
+            hwnd: std::ptr::null_mut(),
+            docs: Vec::new(),
+            cur: 0,
+            status: Status::empty(),
+            find_dlg: std::ptr::null_mut(),
+            find_is_replace: false,
+            font: std::ptr::null_mut(),
+            dpi: 96,
+            settings,
+            chrome: Chrome::new(96),
+            menus,
+            recent_menu,
+            window_active: true,
+            tracking_mouse: false,
+            bars: (true, true),
+            shown_title: String::new(),
+            hook: std::ptr::null_mut(),
+            accel: accelerators(false),
+            global_accel: accelerators(true),
+            bracket_rects: [None, None],
+            bracket_scroll: (0, 0),
+            gutter: Gutter::empty(),
+            explorer: Explorer::empty(),
+            split_drag: None,
+            split_hover: false,
+            md_split_drag: None,
+            md_split_hover: false,
+            pane_hdr_hover: None,
+            pane_hdr_pressed: None,
+            drag_file: None,
+            revealed: None,
+            tree_had_focus: false,
+            syn_font: std::ptr::null_mut(),
+            syn_key: (0, 0, 0),
+            paint_buf: (std::ptr::null_mut(), std::ptr::null_mut(), 0, 0),
+            composing: std::ptr::null_mut(),
+            colored_painted: false,
+            paint_line: (16, 0),
+            prompting_reload: false,
+            span_cache: syntax::SpanCache::default(),
+            paint_vs: Vec::new(),
+            paint_xs: Vec::new(),
+            paint_dx: Vec::new(),
+            update_available: false,
+            update_dot_bmp: std::ptr::null_mut(),
+            session_dir: session::session_dir(),
+            session_lock: None,
+            next_buf_id: 1,
+            session_dirty: false,
+            restoring_session: false,
+        });
+        APP = Box::into_raw(a);
+        let a = app();
+
+        let title = wide(APP_NAME);
+        let hwnd = CreateWindowExW(
+            0, class.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+            std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return None;
+        }
+        a.hwnd = hwnd;
+        a.dpi = GetDpiForWindow(hwnd).max(96);
+        a.chrome.set_dpi(a.dpi);
+        theme::apply_window(hwnd);
+        if let Some((x, y, dx, dy)) = a.settings.window {
+            let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+            wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            wp.rcNormalPosition = RECT { left: x, top: y, right: x + dx, bottom: y + dy };
+            wp.showCmd = SW_HIDE as u32;
+            SetWindowPlacement(hwnd, &wp);
+        }
+        // Re-run WM_NCCALCSIZE now that the title bar is ours.
+        SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        DragAcceptFiles(hwnd, 1);
+        a.status = Status::create(hwnd, a.dpi);
+        a.gutter = Gutter::create(hwnd);
+        a.explorer = Explorer::create(hwnd, TREE_ID, a.dpi, a.settings.show_hidden);
+        if a.settings.folder_pane {
+            // The pane comes back with a root that still exists. If the saved
+            // root is gone, the pane stays on and the first file opened roots it.
+            match a.settings.folder_root.clone().map(std::path::PathBuf::from).filter(|r| r.is_dir()) {
+                Some(root) => a.explorer.set_root(Some(root)),
+                None => {
+                    a.settings.folder_root = None;
+                    a.settings.folder_root_kind = settings::RootKind::Automatic;
+                }
+            }
+        }
+        a.chrome.show_default_btn = !assoc::is_default_txt();
+        a.make_font();
+        if !args.print && a.settings.restore_session {
+            a.session_lock = session::SessionLock::try_acquire(&a.session_dir);
+        }
+        let restored = if !args.print && a.hot_exit_active() {
+            a.restore_session()
+        } else {
+            false
+        };
+        if !restored {
+            a.new_tab();
+        }
+        a.hook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, std::ptr::null_mut(), Some(caret_event), GetCurrentProcessId(), GetCurrentThreadId(), WINEVENT_OUTOFCONTEXT);
+
+        if args.print {
+            // /P: print and leave without ever showing the window.
+            if let Some(f) = &args.file {
+                if a.load(f, None) {
+                    a.print(false);
+                }
+            }
+            DestroyWindow(hwnd);
+            return Some(());
+        }
+        let show = if a.settings.maximized && a.settings.window.is_some() { SW_SHOWMAXIMIZED } else { cmd_show };
+        ShowWindow(hwnd, show);
+        UpdateWindow(hwnd);
+        if let Some(f) = &args.file {
+            let forced = if args.force_ansi {
+                Some(Encoding::Ansi)
+            } else if args.force_unicode {
+                Some(Encoding::Utf16Le)
+            } else {
+                None
+            };
+            a.open_from_command_line(f, forced);
+        }
+        if a.settings.check_updates {
+            update::check_async(hwnd, false);
+        }
+        // Once: Notepad's recent files seed File › Recent files. The flag is set
+        // before the run, so a child that fails or crashes is not run again.
+        if !settings::recent_imported() {
+            settings::set_recent_imported();
+            jumplist::run_async(hwnd, jumplist::IMPORT_RECENT, vec!["/ImportNotepadRecent".into()]);
+        }
+        SetFocus(a.view());
+        Some(())
+    }
+}
+
+fn accelerators(global: bool) -> HACCEL {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    let c = FVIRTKEY | FCONTROL;
+    let cs = c | FSHIFT;
+    let mut list: Vec<(u8, u16, u16)> = vec![
+        (FVIRTKEY, VK_F3, IDM_FIND_NEXT),
+        (FVIRTKEY | FSHIFT, VK_F3, IDM_FIND_PREV),
+    ];
+    if !global {
+        list.extend([
+            (c, b'N' as u16, IDM_NEW),
+            (c, b'T' as u16, IDM_NEW),
+            (cs, b'N' as u16, IDM_NEW_WINDOW),
+            (c, b'O' as u16, IDM_OPEN),
+            (c, b'S' as u16, IDM_SAVE),
+            (cs, b'S' as u16, IDM_SAVE_AS),
+            (c, b'P' as u16, IDM_PRINT),
+            (c, b'W' as u16, IDM_CLOSE_TAB),
+            (c, VK_F4, IDM_CLOSE_TAB),
+            (cs, b'W' as u16, IDM_CLOSE_WINDOW),
+            (c, VK_TAB, IDM_NEXT_TAB),
+            (cs, VK_TAB, IDM_PREV_TAB),
+            (c, VK_NEXT, IDM_NEXT_TAB),
+            (c, VK_PRIOR, IDM_PREV_TAB),
+            (c, b'F' as u16, IDM_FIND),
+            (c, b'H' as u16, IDM_REPLACE),
+            (c, b'G' as u16, IDM_GOTO),
+            (cs, b'M' as u16, IDM_PREVIEW),
+            (FVIRTKEY | FCONTROL | FALT, b'M' as u16, IDM_SPLIT_PREVIEW),
+            (c, b'B' as u16, IDM_FOLDER_PANE),
+            (cs, b'E' as u16, IDM_FOLDER_PANE_KEY),
+            (cs, b'P' as u16, IDM_QUICK_OPEN),
+            (c, b'A' as u16, IDM_SELECT_ALL),
+            // Ours, not the Edit control's: Ctrl+Z reached it as a typed character.
+            (c, b'Z' as u16, IDM_UNDO),
+            (cs, b'Z' as u16, IDM_REDO),
+            (c, b'Y' as u16, IDM_REDO),
+            (c, b'D' as u16, IDM_DUPLICATE),
+            (FVIRTKEY | FSHIFT | FALT, b'F' as u16, IDM_FORMAT_JSON),
+            (FVIRTKEY, VK_F5, IDM_TIME_DATE),
+            (c, VK_OEM_PLUS, IDM_ZOOM_IN),
+            (c, VK_ADD, IDM_ZOOM_IN),
+            (c, VK_OEM_MINUS, IDM_ZOOM_OUT),
+            (c, VK_SUBTRACT, IDM_ZOOM_OUT),
+            (c, b'0' as u16, IDM_ZOOM_RESET),
+            (c, VK_NUMPAD0, IDM_ZOOM_RESET),
+        ]);
+    }
+    let table: Vec<ACCEL> = list.iter().map(|&(f, k, cmd)| ACCEL { fVirt: f, key: k, cmd }).collect();
+    unsafe { CreateAcceleratorTableW(table.as_ptr(), table.len() as i32) }
+}
+
+/// The popups behind File, Edit, View and the settings gear (sentence case, as in Windows 11).
+fn build_menus() -> ([HMENU; MENU_COUNT], HMENU) {
+    unsafe {
+        let add = |m: HMENU, id: u16, s: &str| {
+            let w = wide(s);
+            AppendMenuW(m, MF_STRING, id as usize, w.as_ptr());
+        };
+        let sep = |m: HMENU| {
+            AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
+        };
+
+        let file = CreatePopupMenu();
+        add(file, IDM_NEW, "&New tab\tCtrl+N");
+        add(file, IDM_NEW_WINDOW, "New &window\tCtrl+Shift+N");
+        add(file, IDM_OPEN, "&Open...\tCtrl+O");
+        add(file, IDM_OPEN_FOLDER, "Op&en folder...");
+        add(file, IDM_QUICK_OPEN, "&Quick open...\tCtrl+Shift+P");
+        let recent = CreatePopupMenu();
+        let w = wide("Recent &files");
+        AppendMenuW(file, MF_POPUP, recent as usize, w.as_ptr());
+        add(file, IDM_SAVE, "&Save\tCtrl+S");
+        add(file, IDM_SAVE_AS, "Save &as...\tCtrl+Shift+S");
+        add(file, IDM_SAVE_ALL, "Save a&ll");
+        sep(file);
+        add(file, IDM_PIN, "Pin to &jump list");
+        sep(file);
+        add(file, IDM_PAGE_SETUP, "Page set&up...");
+        add(file, IDM_PRINT, "&Print...\tCtrl+P");
+        sep(file);
+        add(file, IDM_CLOSE_TAB, "&Close tab\tCtrl+W");
+        add(file, IDM_CLOSE_WINDOW, "Close win&dow\tCtrl+Shift+W");
+        add(file, IDM_EXIT, "E&xit");
+
+        let edit = CreatePopupMenu();
+        add(edit, IDM_UNDO, "&Undo\tCtrl+Z");
+        add(edit, IDM_REDO, "&Redo\tCtrl+Y");
+        sep(edit);
+        add(edit, IDM_CUT, "Cu&t\tCtrl+X");
+        add(edit, IDM_COPY, "&Copy\tCtrl+C");
+        add(edit, IDM_PASTE, "&Paste\tCtrl+V");
+        add(edit, IDM_DELETE, "De&lete\tDel");
+        sep(edit);
+        add(edit, IDM_FIND, "&Find...\tCtrl+F");
+        add(edit, IDM_FIND_NEXT, "Find &next\tF3");
+        add(edit, IDM_FIND_PREV, "Find pre&vious\tShift+F3");
+        add(edit, IDM_REPLACE, "&Replace...\tCtrl+H");
+        add(edit, IDM_GOTO, "&Go to...\tCtrl+G");
+        sep(edit);
+        add(edit, IDM_SELECT_ALL, "Select &all\tCtrl+A");
+        add(edit, IDM_TIME_DATE, "Time/&date\tF5");
+        add(edit, IDM_DUPLICATE, "Duplicate l&ine\tCtrl+D");
+        add(edit, IDM_FORMAT_JSON, "Format &JSON\tShift+Alt+F");
+        sep(edit);
+        add(edit, IDM_FONT, "F&ont...");
+
+        let view = CreatePopupMenu();
+        let zoom = CreatePopupMenu();
+        add(zoom, IDM_ZOOM_IN, "Zoom &in\tCtrl+Plus");
+        add(zoom, IDM_ZOOM_OUT, "Zoom &out\tCtrl+Minus");
+        add(zoom, IDM_ZOOM_RESET, "&Restore default zoom\tCtrl+0");
+        let w = wide("&Zoom");
+        AppendMenuW(view, MF_POPUP, zoom as usize, w.as_ptr());
+        add(view, IDM_STATUS_BAR, "&Status bar");
+        add(view, IDM_WRAP, "&Word wrap");
+        add(view, IDM_SYNTAX, "Syntax &colors");
+        add(view, IDM_FOLLOW_TAIL, "Follow &tail");
+        add(view, IDM_LINE_NUMBERS, "&Line numbers");
+        sep(view);
+        add(view, IDM_FOLDER_PANE, "&Folder pane\tCtrl+B");
+        add(view, IDM_REVEAL_FILE, "Reveal active &file in pane");
+        add(view, IDM_PREVIEW, "&Markdown preview\tCtrl+Shift+M");
+        add(view, IDM_SPLIT_PREVIEW, "Markdown &split preview\tCtrl+Alt+M");
+
+        let settings = CreatePopupMenu();
+        add(settings, IDM_DARK, "&Dark mode");
+        sep(settings);
+        add(settings, IDM_CHECK_UPDATES, "Check for &updates");
+        add(settings, IDM_AUTO_UPDATES, "Check for updates at &startup");
+        sep(settings);
+        add(settings, IDM_AUTO_FORMAT_JSON, "&Format minified JSON files on open");
+        add(settings, IDM_RESTORE_SESSION, "&Restore previous session");
+        sep(settings);
+        add(settings, IDM_IMPORT_PINS, "&Import pinned files from Notepad");
+        add(settings, IDM_FILE_ASSOC, "File &associations...");
+        sep(settings);
+        add(settings, IDM_ABOUT, &format!("&About {APP_NAME}"));
+        ([file, edit, view, settings], recent)
+    }
+}
+
+impl App {
+    fn s(&self, v: i32) -> i32 {
+        muldiv(v, self.dpi as i32, 96)
+    }
+
+    fn doc(&self) -> &Doc {
+        &self.docs[self.cur]
+    }
+
+    fn doc_mut(&mut self) -> &mut Doc {
+        &mut self.docs[self.cur]
+    }
+
+    /// The active tab's edit control.
+    pub fn edit(&self) -> HWND {
+        self.docs.get(self.cur).map_or(std::ptr::null_mut(), |d| d.edit)
+    }
+
+    /// The active tab's Markdown preview, or null while it shows the editor.
+    fn preview(&self) -> HWND {
+        self.docs.get(self.cur).map_or(std::ptr::null_mut(), |d| d.preview)
+    }
+
+    fn image_view(&self) -> HWND {
+        self.docs.get(self.cur).map_or(std::ptr::null_mut(), |d| d.image_view)
+    }
+
+    fn table_view(&self) -> HWND {
+        self.docs.get(self.cur).map_or(std::ptr::null_mut(), |d| d.table_view)
+    }
+
+    fn pdf_view(&self) -> HWND {
+        self.docs.get(self.cur).map_or(std::ptr::null_mut(), |d| d.pdf_view)
+    }
+
+    fn gate(&self) -> HWND {
+        self.docs.get(self.cur).map_or(std::ptr::null_mut(), |d| d.gate)
+    }
+
+    fn preview_mode(&self) -> PreviewMode {
+        self.docs.get(self.cur).map_or(PreviewMode::Off, |d| d.preview_mode)
+    }
+
+    fn is_full_preview(&self) -> bool {
+        self.preview_mode() == PreviewMode::Full && !self.preview().is_null()
+    }
+
+    fn is_split_preview(&self) -> bool {
+        self.preview_mode() == PreviewMode::Split && !self.preview().is_null()
+    }
+
+    fn split_preview_shown(&self) -> bool {
+        self.is_split_preview() && (self.client_width() - self.editor_left()) >= self.s(MD_SPLIT_HIDE_BELOW)
+    }
+
+    fn overlay_active(&self) -> bool {
+        self.is_full_preview()
+            || !self.image_view().is_null()
+            || !self.table_view().is_null()
+            || !self.pdf_view().is_null()
+            || !self.gate().is_null()
+    }
+
+    fn view(&self) -> HWND {
+        let g = self.gate();
+        if !g.is_null() {
+            return g;
+        }
+        let pdf = self.pdf_view();
+        if !pdf.is_null() {
+            return pdf;
+        }
+        let tv = self.table_view();
+        if !tv.is_null() {
+            return tv;
+        }
+        let iv = self.image_view();
+        if !iv.is_null() {
+            return iv;
+        }
+        if self.is_full_preview() { self.preview() } else { self.edit() }
+    }
+
+    fn make_font(&mut self) {
+        unsafe {
+            if !self.font.is_null() {
+                DeleteObject(self.font);
+            }
+            let mut lf: LOGFONTW = std::mem::zeroed();
+            lf.lfHeight = -muldiv(self.settings.point_size, self.dpi as i32, 720);
+            lf.lfWeight = self.settings.weight;
+            lf.lfItalic = self.settings.italic as u8;
+            lf.lfCharSet = self.settings.charset;
+            for (d, s) in lf.lfFaceName.iter_mut().zip(self.settings.face.encode_utf16().take(31)) {
+                *d = s;
+            }
+            self.font = CreateFontIndirectW(&lf);
+            // A new font may reuse the old handle's value.
+            self.syn_key = (0, 0, 0);
+            for d in &self.docs {
+                SendMessageW(d.edit, WM_SETFONT, self.font as usize, 1);
+            }
+        }
+        self.layout();
+        self.fit_scrollbars();
+    }
+
+    /// A new edit control (hidden). Word wrap is decided by WS_HSCROLL, so
+    /// toggling it means making new controls and carrying the text across.
+    fn make_edit(&self, text: &[u16], sel: (usize, usize), modified: bool, zoom: i32) -> HWND {
+        unsafe {
+            let mut style = WS_CHILD | WS_CLIPSIBLINGS | WS_VSCROLL | ES_MULTILINE as u32 | ES_NOHIDESEL as u32;
+            if !self.settings.wrap {
+                style |= WS_HSCROLL;
+            }
+            let class = wide("Edit");
+            // At the editor's size before the text goes in: at width 0 a wrapped
+            // text breaks after each character, and 500 KB took 9 s to wrap.
+            let (x, y, w, h) = self.edit_rect();
+            let edit = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), style, x, y, w, h, self.hwnd, EDIT_ID as HMENU, dialogs::hinstance(), std::ptr::null());
+            SendMessageW(edit, EM_SETEXTENDEDSTYLE, ES_EX_ALLOWEOL_ALL | ES_EX_CONVERT_EOL_ON_PASTE | ES_EX_ZOOMABLE, (ES_EX_ALLOWEOL_ALL | ES_EX_CONVERT_EOL_ON_PASTE | ES_EX_ZOOMABLE) as isize);
+            SendMessageW(edit, EM_SETLIMITTEXT, 0, 0);
+            SendMessageW(edit, WM_SETFONT, self.font as usize, 0);
+            SendMessageW(edit, EM_SETMARGINS, (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize, 0);
+            SetWindowSubclass(edit, Some(edit_subclass), 1, 0);
+            theme::apply_control(edit, "DarkMode_Explorer");
+            self.pad_edit(edit);
+            if !text.is_empty() {
+                set_edit_text(edit, text);
+            }
+            SendMessageW(edit, EM_SETENDOFLINE, if text.is_empty() { EC_ENDOFLINE_CRLF } else { EC_ENDOFLINE_DETECTFROMCONTENT }, 0);
+            SendMessageW(edit, EM_SETMODIFY, modified as usize, 0);
+            SendMessageW(edit, EM_SETSEL, sel.0, sel.1 as isize);
+            if zoom != 100 {
+                SendMessageW(edit, EM_SETZOOM, zoom as usize, 100);
+            }
+            // The status bar must stay above editors that reach under it.
+            SetWindowPos(self.status.hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            edit
+        }
+    }
+
+    fn client_width(&self) -> i32 {
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.hwnd, &mut rc) };
+        rc.right
+    }
+
+    pub fn active_edit(&self) -> HWND {
+        if self.docs.is_empty() || self.is_full_preview() {
+            std::ptr::null_mut()
+        } else {
+            self.edit()
+        }
+    }
+
+    fn gutter_width(&mut self) -> i32 {
+        if !self.settings.line_numbers || self.docs.is_empty() || self.overlay_active() || self.gutter.hwnd.is_null() {
+            return 0;
+        }
+        let e = self.edit();
+        if e.is_null() {
+            return 0;
+        }
+        let lines = unsafe { SendMessageW(e, EM_GETFILELINECOUNT, 0, 0).max(1) as usize };
+        let font = self.syntax_font(e);
+        gutter::calc_width(self.gutter.hwnd, font, self.dpi, lines)
+    }
+
+    fn sync_gutter(&mut self) {
+        if !self.settings.line_numbers || self.docs.is_empty() || self.overlay_active() {
+            return;
+        }
+        let w = self.gutter_width();
+        if w != self.gutter.width {
+            self.layout();
+        } else {
+            self.gutter.invalidate();
+        }
+    }
+
+    pub fn paint_gutter(&mut self, hwnd: HWND) {
+        let e = self.active_edit();
+        unsafe {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let (w, h) = (rc.right.max(1), rc.bottom.max(1));
+            let mem = CreateCompatibleDC(hdc);
+            let bmp = CreateCompatibleBitmap(hdc, w, h);
+            let old_bmp = SelectObject(mem, bmp);
+
+            let p = theme::palette();
+            let (bg, _) = theme::syntax_colors();
+            theme::fill(mem, &rc, bg);
+            theme::fill(mem, &RECT { left: rc.right - 1, top: 0, right: rc.right, bottom: rc.bottom }, p.separator);
+
+            if !e.is_null() {
+                let font = self.syntax_font(e);
+                let old_font = SelectObject(mem, font);
+                SetBkMode(mem, TRANSPARENT as i32);
+                let mut tm: TEXTMETRICW = std::mem::zeroed();
+                GetTextMetricsW(mem, &mut tm);
+                let line_h = tm.tmHeight.max(1);
+
+                let mut view: RECT = std::mem::zeroed();
+                SendMessageW(e, EM_GETRECT, 0, &mut view as *mut RECT as isize);
+
+                let first_vis = SendMessageW(e, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as usize;
+                let total_vis = SendMessageW(e, EM_GETLINECOUNT, 0, 0).max(1) as usize;
+                let (sel_start, _) = self.sel();
+                let caret_line = SendMessageW(e, EM_FILELINEFROMCHAR, sel_start, 0).max(0) as usize;
+
+                let mut prev_file_line = if first_vis > 0 {
+                    let prev_ch = SendMessageW(e, EM_LINEINDEX, first_vis - 1, 0);
+                    (prev_ch >= 0).then(|| SendMessageW(e, EM_FILELINEFROMCHAR, prev_ch as usize, 0).max(0) as usize)
+                } else {
+                    None
+                };
+
+                let right_pad = self.s(10) + 1;
+                let mut vis = first_vis;
+                while vis < total_vis {
+                    let y = view.top + (vis - first_vis) as i32 * line_h;
+                    if y >= rc.bottom {
+                        break;
+                    }
+                    let ch = SendMessageW(e, EM_LINEINDEX, vis, 0);
+                    if ch < 0 {
+                        break;
+                    }
+                    let file_line = SendMessageW(e, EM_FILELINEFROMCHAR, ch as usize, 0).max(0) as usize;
+                    if prev_file_line != Some(file_line) && y + line_h > 0 {
+                        let label = (file_line + 1).to_string();
+                        let label_w: Vec<u16> = label.encode_utf16().collect();
+                        SetTextColor(mem, if file_line == caret_line { p.text_secondary } else { p.text_inactive });
+                        let mut tr = RECT { left: 0, top: y, right: (rc.right - right_pad).max(0), bottom: y + line_h };
+                        DrawTextW(mem, label_w.as_ptr(), label_w.len() as i32, &mut tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    }
+                    prev_file_line = Some(file_line);
+                    vis += 1;
+                }
+                SelectObject(mem, old_font);
+            }
+
+            BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old_bmp);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            EndPaint(hwnd, &ps);
+        }
+    }
+
+    pub fn click_gutter(&mut self, y: i32) {
+        let e = self.active_edit();
+        if e.is_null() {
+            return;
+        }
+        let font = self.syntax_font(e);
+        unsafe {
+            let dc = GetDC(e);
+            let old = SelectObject(dc, font);
+            let mut tm: TEXTMETRICW = std::mem::zeroed();
+            GetTextMetricsW(dc, &mut tm);
+            SelectObject(dc, old);
+            ReleaseDC(e, dc);
+            let line_h = tm.tmHeight.max(1);
+            let mut view: RECT = std::mem::zeroed();
+            SendMessageW(e, EM_GETRECT, 0, &mut view as *mut RECT as isize);
+            let first_vis = SendMessageW(e, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as i32;
+            let total_vis = SendMessageW(e, EM_GETLINECOUNT, 0, 0).max(1) as i32;
+            let vis = (first_vis + (y - view.top).div_euclid(line_h)).clamp(0, total_vis - 1) as usize;
+            let ch = SendMessageW(e, EM_LINEINDEX, vis, 0);
+            if ch >= 0 {
+                SetFocus(e);
+                SendMessageW(e, EM_SETSEL, ch as usize, ch as isize);
+                SendMessageW(e, EM_SCROLLCARET, 0, 0);
+            }
+        }
+        self.update_status();
+        self.update_brackets();
+        self.gutter.invalidate();
+    }
+
+    fn layout(&mut self) {
+        let gw = self.gutter_width();
+        self.gutter.width = gw;
+        unsafe {
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(self.hwnd, &mut rc);
+            let top = self.chrome.top_height();
+            let sh = if self.settings.status_bar { self.status.height() } else { 0 };
+            let height = (rc.bottom - sh - top).max(0);
+            let pane = self.pane_width();
+            let left = self.editor_left();
+            let dragging = self.split_drag.is_some() || self.md_split_drag.is_some();
+            let tree = self.explorer.hwnd;
+            let edit = self.edit();
+            let p = self.preview();
+            let iv = self.image_view();
+            let tv = self.table_view();
+            let pdf = self.pdf_view();
+            let g = self.gate();
+
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            let mut hdwp = BeginDeferWindowPos(8);
+            let mut defer = |h: HWND, x: i32, y: i32, w: i32, ht: i32, f: u32| {
+                if !hdwp.is_null() {
+                    hdwp = DeferWindowPos(hdwp, h, std::ptr::null_mut(), x, y, w, ht, f);
+                } else {
+                    SetWindowPos(h, std::ptr::null_mut(), x, y, w, ht, f);
+                }
+            };
+
+            let tree_vis = !tree.is_null() && (GetWindowLongW(tree, GWL_STYLE) as u32 & WS_VISIBLE != 0);
+            if pane > 0 {
+                let hdr = self.chrome.pane_header_height();
+                defer(tree, 0, top + hdr, pane, (height - hdr).max(0), flags | if tree_vis { 0 } else { SWP_SHOWWINDOW });
+            } else if tree_vis {
+                // The style, not IsWindowVisible: that is false while the main window is hidden.
+                let focus = GetFocus();
+                ShowWindow(tree, SW_HIDE);
+                if focus == tree || IsChild(tree, focus) != 0 {
+                    SetFocus(self.view());
+                }
+            }
+
+            let gut_vis = !self.gutter.hwnd.is_null() && (GetWindowLongW(self.gutter.hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0);
+            if gw > 0 {
+                defer(self.gutter.hwnd, left, top, gw, height, flags | SWP_NOCOPYBITS | if gut_vis { 0 } else { SWP_SHOWWINDOW });
+            } else if gut_vis {
+                ShowWindow(self.gutter.hwnd, SW_HIDE);
+            }
+
+            if !edit.is_null() {
+                let (x, y, w, h) = self.edit_rect();
+                let ef = if dragging { flags | SWP_NOCOPYBITS } else { flags };
+                defer(edit, x, y, w, h, ef);
+            }
+            if !p.is_null() {
+                if self.is_split_preview() {
+                    if let Some(sx) = self.md_split_x() {
+                        let px = sx + self.s(SPLIT_W);
+                        let pw = (rc.right - px).max(0);
+                        let p_vis = GetWindowLongW(p, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+                        defer(p, px, top, pw, height, flags | SWP_NOCOPYBITS | if p_vis { 0 } else { SWP_SHOWWINDOW });
+                    } else {
+                        ShowWindow(p, SW_HIDE);
+                    }
+                } else {
+                    // RichEdit re-wraps on a resize but repaints only the new strip;
+                    // without NOCOPYBITS the old wrap stays on screen while the user drags.
+                    defer(p, left, top, (rc.right - left).max(0), height, flags | SWP_NOCOPYBITS);
+                }
+            }
+            if !iv.is_null() {
+                defer(iv, left, top, (rc.right - left).max(0), height, flags | SWP_NOCOPYBITS);
+            }
+            if !tv.is_null() {
+                defer(tv, left, top, (rc.right - left).max(0), height, flags | SWP_NOCOPYBITS);
+            }
+            if !pdf.is_null() {
+                defer(pdf, left, top, (rc.right - left).max(0), height, flags | SWP_NOCOPYBITS);
+            }
+            if !g.is_null() {
+                defer(g, left, top, (rc.right - left).max(0), height, flags | SWP_NOCOPYBITS);
+            }
+            if !dragging {
+                let st_vis = GetWindowLongW(self.status.hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+                let st_flag = if self.settings.status_bar {
+                    if st_vis { 0 } else { SWP_SHOWWINDOW }
+                } else if st_vis {
+                    SWP_HIDEWINDOW
+                } else {
+                    0
+                };
+                defer(self.status.hwnd, 0, rc.bottom - sh, rc.right, sh, flags | st_flag);
+            }
+            if !hdwp.is_null() {
+                EndDeferWindowPos(hdwp);
+            }
+
+            if pane > 0 && !dragging {
+                InvalidateRect(self.hwnd, &self.splitter_rect(), 0);
+                InvalidateRect(self.hwnd, &self.pane_header_rect(), 0);
+            }
+            if self.split_preview_shown() && !dragging {
+                InvalidateRect(self.hwnd, &self.md_splitter_rect(), 0);
+            }
+            if gw > 0 {
+                self.gutter.invalidate();
+            }
+            if !edit.is_null() {
+                self.pad_edit(edit);
+            }
+            if !p.is_null() {
+                self.pad_edit(p);
+                if preview::width_changed(p) {
+                    SetTimer(self.hwnd, PREVIEW_TIMER, 150, None);
+                }
+            }
+        }
+    }
+
+    /// Where the active editor goes: (x, y, width, height) in the client area.
+    fn edit_rect(&self) -> (i32, i32, i32, i32) {
+        unsafe {
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(self.hwnd, &mut rc);
+            let top = self.chrome.top_height();
+            let sh = if self.settings.status_bar { self.status.height() } else { 0 };
+            let height = (rc.bottom - sh - top).max(0);
+            let left = self.editor_left() + self.gutter.width;
+            let right = self.md_split_x().unwrap_or(rc.right);
+            // An unneeded scrollbar is pushed past the window edge / under the status bar.
+            let (v, h) = self.bars;
+            let extra_w = if v || self.split_preview_shown() { 0 } else { GetSystemMetricsForDpi(SM_CXVSCROLL, self.dpi) };
+            let extra_h = if h || self.settings.wrap { 0 } else { GetSystemMetricsForDpi(SM_CYHSCROLL, self.dpi) };
+            (left, top, (right - left).max(0) + extra_w, height + extra_h)
+        }
+    }
+
+    /// The pane shows: turned on, with a root, in a window wide enough.
+    fn pane_shown(&self) -> bool {
+        self.settings.folder_pane && self.explorer.root().is_some() && self.client_width() >= self.s(PANE_HIDE_BELOW)
+    }
+
+    /// Width of the folder pane in pixels, 0 when it is hidden.
+    fn pane_width(&self) -> i32 {
+        if !self.pane_shown() {
+            return 0;
+        }
+        let max = (self.client_width() * 2 / 5).max(self.s(PANE_MIN));
+        match self.split_drag {
+            Some((_, 0, _)) => 0,
+            Some((_, cur_px, _)) => cur_px.clamp(self.s(PANE_MIN), max),
+            None => self.s(self.settings.folder_width).clamp(self.s(PANE_MIN), max),
+        }
+    }
+
+    /// Where the editor starts: right of the pane and its splitter.
+    fn editor_left(&self) -> i32 {
+        let w = self.pane_width();
+        if w > 0 { w + self.s(SPLIT_W) } else { 0 }
+    }
+
+    fn pane_header_rect(&self) -> RECT {
+        let w = self.pane_width();
+        let top = self.chrome.top_height();
+        RECT { left: 0, top, right: w, bottom: if w > 0 { top + self.chrome.pane_header_height() } else { top } }
+    }
+
+    fn paint_pane_header(&self, hdc: HDC) {
+        let r = self.pane_header_rect();
+        if r.right > r.left {
+            let title = self.explorer.root_name().unwrap_or("");
+            self.chrome.paint_pane_header(hdc, &r, title, self.pane_hdr_hover, self.pane_hdr_pressed);
+        }
+    }
+
+    fn splitter_rect(&self) -> RECT {
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.hwnd, &mut rc) };
+        let sh = if self.settings.status_bar { self.status.height() } else { 0 };
+        let w = self.pane_width();
+        RECT { left: w, top: self.chrome.top_height(), right: if w > 0 { w + self.s(SPLIT_W) } else { 0 }, bottom: rc.bottom - sh }
+    }
+
+    fn on_splitter(&self, x: i32, y: i32) -> bool {
+        let r = self.splitter_rect();
+        r.right > r.left && x >= r.left && x < r.right && y >= r.top && y < r.bottom
+    }
+
+    fn paint_splitter(&self, hdc: HDC) {
+        let r = self.splitter_rect();
+        if r.right > r.left {
+            let p = theme::palette();
+            theme::fill(hdc, &r, p.surface);
+            if self.split_hover || self.split_drag.is_some() {
+                let bar_w = self.s(2).max(2).min(r.right - r.left);
+                theme::fill(hdc, &RECT { left: r.right - bar_w, ..r }, p.accent);
+            } else {
+                theme::fill(hdc, &RECT { left: r.right - 1, ..r }, p.line);
+            }
+        }
+    }
+
+    fn md_split_x(&self) -> Option<i32> {
+        if !self.split_preview_shown() {
+            return None;
+        }
+        let avail_left = self.editor_left();
+        let avail_w = self.client_width() - avail_left;
+        let split_w = self.s(SPLIT_W);
+        let min_w = self.s(MD_PANE_MIN);
+        let ratio = self.md_split_drag.map_or(self.settings.md_split_permille, |(_, r)| r);
+        let usable = (avail_w - split_w).max(0);
+        let left_w = muldiv(usable, ratio, 1000).clamp(min_w, (usable - min_w).max(min_w));
+        Some(avail_left + left_w)
+    }
+
+    fn md_splitter_rect(&self) -> RECT {
+        let Some(sx) = self.md_split_x() else {
+            return RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        };
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.hwnd, &mut rc) };
+        let sh = if self.settings.status_bar { self.status.height() } else { 0 };
+        RECT { left: sx, top: self.chrome.top_height(), right: sx + self.s(SPLIT_W), bottom: rc.bottom - sh }
+    }
+
+    fn on_md_splitter(&self, x: i32, y: i32) -> bool {
+        let r = self.md_splitter_rect();
+        r.right > r.left && x >= r.left && x < r.right && y >= r.top && y < r.bottom
+    }
+
+    fn paint_md_splitter(&self, hdc: HDC) {
+        let r = self.md_splitter_rect();
+        if r.right > r.left {
+            let p = theme::palette();
+            theme::fill(hdc, &r, p.surface);
+            if self.md_split_hover || self.md_split_drag.is_some() {
+                let bar_w = self.s(2).max(2).min(r.right - r.left);
+                let cx = (r.left + r.right) / 2 - bar_w / 2;
+                theme::fill(hdc, &RECT { left: cx, right: cx + bar_w, ..r }, p.accent);
+            } else {
+                let cx = (r.left + r.right) / 2;
+                theme::fill(hdc, &RECT { left: cx, right: cx + 1, ..r }, p.line);
+            }
+        }
+    }
+
+    fn sync_preview_scroll(&self) {
+        if self.split_preview_shown() {
+            preview::sync_scroll(self.edit(), self.preview());
+        }
+    }
+
+    /// Does the active editor need its (vertical, horizontal) scrollbar? The
+    /// control keeps the ranges current because the bars always exist.
+    fn scrollbar_need(&self) -> (bool, bool) {
+        let need = |bar| unsafe {
+            let mut si: SCROLLINFO = std::mem::zeroed();
+            si.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
+            si.fMask = SIF_ALL;
+            GetScrollInfo(self.edit(), bar, &mut si) != 0 && si.nPage > 0 && (si.nMax - si.nMin + 1 > si.nPage as i32 || si.nPos > si.nMin)
+        };
+        (need(SB_VERT), !self.settings.wrap && need(SB_HORZ))
+    }
+
+    /// Show only the scrollbars there is something to scroll for. Showing one
+    /// narrows the text, which can only add lines, so this settles in a pass or two.
+    fn fit_scrollbars(&mut self) {
+        // Resizing the editor makes it send EN_VSCROLL / EN_HSCROLL back before the
+        // new layout settles. Refitting from that half-done state flipped the bar
+        // back every time and recursed until the stack overflowed; the loop below
+        // re-checks once the layout has settled, so the nested call has nothing to do.
+        if FITTING.with(|f| f.replace(true)) {
+            return;
+        }
+        for _ in 0..3 {
+            let need = self.scrollbar_need();
+            if need == self.bars {
+                break;
+            }
+            self.bars = need;
+            self.layout();
+            // Resizing re-insets the text without re-scrolling; keep the caret in view.
+            unsafe { SendMessageW(self.edit(), EM_SCROLLCARET, 0, 0) };
+        }
+        FITTING.with(|f| f.set(false));
+    }
+
+    /// Inset the text like Windows 11 Notepad. The control resets this rect on
+    /// every resize, font change and zoom, so it is re-applied after each.
+    fn pad_edit(&self, edit: HWND) {
+        unsafe {
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(edit, &mut rc);
+            let pad = self.s(if self.docs.iter().any(|d| d.preview == edit) { PREVIEW_PAD } else { EDIT_PAD });
+            rc.left += pad;
+            rc.top += pad;
+            rc.right = (rc.right - pad).max(rc.left + 1);
+            // The same rect again still wraps the whole text again (about 240 ms
+            // for a 500 KB line), and layout runs after each tab switch.
+            let mut now: RECT = std::mem::zeroed();
+            SendMessageW(edit, EM_GETRECT, 0, &mut now as *mut RECT as isize);
+            if (now.left, now.top, now.right, now.bottom) == (rc.left, rc.top, rc.right, rc.bottom) {
+                return;
+            }
+            SendMessageW(edit, EM_SETRECTNP, 0, &rc as *const RECT as isize);
+        }
+    }
+
+    fn invalidate_chrome(&self) {
+        unsafe {
+            let rc = RECT { left: 0, top: 0, right: self.client_width(), bottom: self.chrome.top_height() };
+            InvalidateRect(self.hwnd, &rc, 0);
+        }
+    }
+
+    fn chrome_layout(&mut self) -> Layout {
+        let w = self.client_width();
+        let md = self.docs.get(self.cur).and_then(|d| d.path.as_deref()).is_some_and(markdown::is_markdown);
+        let doc_kind = self.docs.get(self.cur).map_or(DocKind::Text, |d| d.kind);
+        self.chrome.preview = if !self.gate().is_null() {
+            None
+        } else if let Some(kind) = self.docs.get(self.cur).and_then(|d| d.image_kind) {
+            if !self.image_view().is_null() {
+                Some(if kind.is_svg() { ModeButton::ViewCode } else { ModeButton::ViewHex })
+            } else {
+                Some(ModeButton::ViewImage)
+            }
+        } else if doc_kind == DocKind::Csv {
+            Some(if !self.table_view().is_null() { ModeButton::ViewRaw } else { ModeButton::ViewTable })
+        } else if doc_kind == DocKind::Rtf {
+            Some(if self.is_full_preview() { ModeButton::ViewRaw } else { ModeButton::MarkdownPreview })
+        } else if md {
+            Some(if self.is_full_preview() { ModeButton::MarkdownEdit } else { ModeButton::MarkdownPreview })
+        } else {
+            None
+        };
+        let can_split = self.gate().is_null()
+            && self.docs.get(self.cur).is_some_and(|d| {
+                d.image_kind.is_none()
+                    && !matches!(d.kind, DocKind::Csv | DocKind::Rtf | DocKind::Pdf | DocKind::Spreadsheet | DocKind::Zip | DocKind::Docx)
+                    && (md || d.preview_mode == PreviewMode::Split)
+            });
+        self.chrome.split_preview = can_split.then(|| self.is_split_preview());
+        self.chrome.line_numbers = (!self.overlay_active()).then_some(self.settings.line_numbers);
+        // The setting, not the width: in a narrow window the pane is on but hidden,
+        // and the button and the menu check must still offer to turn it off.
+        self.chrome.pane = Some(self.pane_on());
+        self.chrome.layout(w, self.docs.len(), self.cur)
+    }
+
+    fn hit(&mut self, x: i32, y: i32) -> Hit {
+        let l = self.chrome_layout();
+        self.chrome.hit(&l, x, y)
+    }
+
+    fn set_hover(&mut self, h: Hit) {
+        if self.chrome.hover != h {
+            self.chrome.hover = h;
+            self.invalidate_chrome();
+        }
+    }
+
+    fn paint_chrome(&mut self, hdc: HDC) {
+        let tabs: Vec<TabView> = (0..self.docs.len()).map(|i| TabView { title: self.tab_title(i), modified: self.doc_modified(i) }).collect();
+        let l = self.chrome_layout();
+        let maximized = unsafe { IsZoomed(self.hwnd) } != 0;
+        self.chrome.paint(hdc, &l, self.client_width(), &tabs, self.cur, self.window_active, maximized);
+    }
+
+    fn doc_modified(&self, i: usize) -> bool {
+        unsafe { SendMessageW(self.docs[i].edit, EM_GETMODIFY, 0, 0) != 0 }
+    }
+
+    fn modified(&self) -> bool {
+        self.doc_modified(self.cur)
+    }
+
+    fn tab_title(&self, i: usize) -> String {
+        match &self.docs[i].path {
+            Some(p) => std::path::Path::new(p).file_name().map_or(p.clone(), |n| n.to_string_lossy().into_owned()),
+            None => "Untitled".into(),
+        }
+    }
+
+    /// Window title (taskbar, Alt+Tab) and the tab strip, when anything shown changed.
+    fn update_title(&mut self) {
+        let m = self.modified();
+        let t = format!("{}{} - {APP_NAME}", if m { "*" } else { "" }, self.tab_title(self.cur));
+        if t != self.shown_title {
+            dialogs::set_text(self.hwnd, &t);
+            self.shown_title = t;
+            self.invalidate_chrome();
+        }
+        self.follow_tab();
+        // A save as, a rename or a load can move the tab into or out of a colored file type.
+        if self.colors_on() != self.colored_painted {
+            unsafe { InvalidateRect(self.edit(), std::ptr::null(), 0) };
+        }
+    }
+
+    /// The folder pane shows the active tab's file in bold (only when it changed).
+    /// An automatic root also moves to the file's folder, so a file opened from
+    /// another folder is in the tree. A chosen root stays. A rename in progress
+    /// in the tree keeps the root where it is.
+    fn follow_tab(&mut self) {
+        let path = self.docs.get(self.cur).and_then(|d| d.path.clone());
+        if self.settings.folder_pane && !self.explorer.editing() {
+            if let Some(file) = path.as_deref().map(std::path::Path::new) {
+                let kind = self.settings.folder_root_kind;
+                if let Some((kind, root)) = explorer::follow_root(self.explorer.root(), kind, file) {
+                    let pane_was = self.pane_on();
+                    self.assign_root(Some(root), kind);
+                    if self.pane_on() != pane_was {
+                        self.relayout();
+                    }
+                }
+            }
+        }
+        if self.revealed.as_ref() != Some(&path) {
+            self.revealed = Some(path.clone());
+            self.explorer.reveal(path.as_deref().map(std::path::Path::new));
+        }
+    }
+
+    fn caret(&self) -> (usize, usize) {
+        unsafe {
+            let e = self.edit();
+            let idx = SendMessageW(e, EM_GETCARETINDEX, 0, 0) as usize;
+            let line = SendMessageW(e, EM_FILELINEFROMCHAR, idx, 0) as usize;
+            let start = SendMessageW(e, EM_FILELINEINDEX, line, 0) as usize;
+            (line + 1, idx.saturating_sub(start) + 1)
+        }
+    }
+
+    /// (selected, total) characters, a CRLF line break counting as one.
+    fn char_counts(&self) -> (usize, usize) {
+        unsafe {
+            let e = self.edit();
+            let len = GetWindowTextLengthW(e).max(0) as usize;
+            let crlf = SendMessageW(e, EM_GETENDOFLINE, 0, 0) as usize == EC_ENDOFLINE_CRLF;
+            let line_of = |i: usize| SendMessageW(e, EM_FILELINEFROMCHAR, i, 0).max(0) as usize;
+            let (s, end) = self.sel();
+            if !crlf {
+                return (end - s, len);
+            }
+            let lines = SendMessageW(e, EM_GETFILELINECOUNT, 0, 0).max(1) as usize;
+            ((end - s).saturating_sub(line_of(end) - line_of(s)), len.saturating_sub(lines - 1))
+        }
+    }
+
+    pub fn update_status(&mut self) {
+        if !self.settings.status_bar || self.docs.is_empty() {
+            return;
+        }
+        let (ln, col) = self.caret();
+        let (sel, total) = self.char_counts();
+        let noun = if total == 1 { "character" } else { "characters" };
+        let chars = if sel > 0 { format!("{} of {} {noun}", group(sel), group(total)) } else { format!("{} {noun}", group(total)) };
+        let eol = match unsafe { SendMessageW(self.edit(), EM_GETENDOFLINE, 0, 0) } {
+            2 => "Macintosh (CR)",
+            3 => "Unix (LF)",
+            _ => "Windows (CRLF)",
+        };
+        if !self.gate().is_null() {
+            self.status.set(status::POS, "Large file");
+            self.status.set(status::CHARS, "");
+            self.status.set(status::ZOOM, "");
+            self.status.set(status::EOL, "");
+            self.status.set(status::ENCODING, "");
+        } else if !self.pdf_view().is_null() {
+            self.status.set(status::POS, &pdf_view::status_text(self.pdf_view()));
+            self.status.set(status::CHARS, "");
+            self.status.set(status::ZOOM, "");
+            self.status.set(status::EOL, "");
+            self.status.set(status::ENCODING, "");
+        } else if !self.table_view().is_null() {
+            self.status.set(status::POS, &table_view::status_text(self.table_view()));
+            self.status.set(status::CHARS, "");
+            self.status.set(status::ZOOM, "");
+            self.status.set(status::EOL, "");
+            self.status.set(status::ENCODING, "");
+        } else if !self.image_view().is_null() {
+            self.status.set(status::POS, &image_view::status_text(self.image_view()));
+            self.status.set(status::CHARS, "");
+            self.status.set(status::ZOOM, "");
+            self.status.set(status::EOL, "");
+            self.status.set(status::ENCODING, "");
+        } else {
+            let pos = if self.is_full_preview() {
+                match self.doc().kind {
+                    DocKind::Rtf => "RTF preview".into(),
+                    DocKind::Docx => self.doc().docx_doc.as_ref().map_or_else(|| "DOCX preview".into(), docx_view::status_text),
+                    _ => "Markdown preview".into(),
+                }
+            } else if self.is_split_preview() {
+                format!("Ln {ln}, Col {col} · Split preview")
+            } else if self.doc().image_hex_readonly {
+                format!("Ln {ln}, Col {col} (Hex, read-only)")
+            } else if self.doc().binary_readonly {
+                format!("Ln {ln}, Col {col} (Binary, read-only)")
+            } else {
+                format!("Ln {ln}, Col {col}")
+            };
+            self.status.set(status::POS, &pos);
+            self.status.set(status::CHARS, &chars);
+            self.status.set(status::ZOOM, &format!("{}%", self.doc().zoom));
+            self.status.set(status::EOL, eol);
+            self.status.set(status::ENCODING, self.doc().encoding.label());
+        }
+        if self.settings.line_numbers {
+            self.gutter.invalidate();
+        }
+    }
+
+    fn set_message(&mut self, msg: &str) {
+        self.status.set(status::MESSAGE, msg);
+        self.status.link = false;
+    }
+
+    /// A finished update check. The startup check only speaks up, in the status
+    /// bar, when there is something new; a check from the menu always answers.
+    fn jumplist_result(&mut self, what: usize, result: Option<jumplist::Tally>) {
+        if what == jumplist::IMPORT_RECENT {
+            return; // silent: File › Recent files reads the registry when it opens
+        }
+        if what == jumplist::PIN {
+            self.set_message(match result {
+                None => "Couldn't pin it to the jump list",
+                Some(t) if t.missing > 0 => "Save the file first, then pin it",
+                Some(t) if t.already > 0 => "Already pinned to the jump list",
+                Some(_) => "Pinned to the taskbar jump list",
+            });
+            return;
+        }
+        self.set_message("");
+        let files = |n: u32| if n == 1 { "1 file".to_string() } else { format!("{n} files") };
+        let text = match result {
+            None => "Couldn't import Notepad's pinned files.".to_string(),
+            Some(t) => {
+                let mut lines = Vec::new();
+                if t.pinned > 0 {
+                    lines.push(format!("Pinned {} from Notepad. Right-click {APP_NAME} on the taskbar to see them.", files(t.pinned)));
+                }
+                if t.already > 0 {
+                    lines.push(format!("{} already pinned.", files(t.already)));
+                }
+                if t.missing > 0 {
+                    lines.push(format!("Skipped {} that no longer exist where Notepad last saw them (moved, deleted, or on a drive that isn't connected).", files(t.missing)));
+                }
+                if lines.is_empty() {
+                    lines.push("Notepad has no pinned files.".into());
+                }
+                lines.join("\n\n")
+            }
+        };
+        dialogs::message_box(self.hwnd, "Import pinned files from Notepad", &text, &[("OK", IDOK)]);
+    }
+
+    fn sync_update_menu_dot(&mut self) {
+        unsafe {
+            let old = self.update_dot_bmp;
+            let new_bmp = if self.update_available {
+                let size = GetSystemMetricsForDpi(SM_CXMENUCHECK, self.dpi).max(self.s(15));
+                let radius = 3.0 * self.dpi as f32 / 96.0;
+                theme::dot_bitmap(size, radius, theme::palette().accent)
+            } else {
+                std::ptr::null_mut()
+            };
+            self.update_dot_bmp = new_bmp;
+            let mut mii: MENUITEMINFOW = std::mem::zeroed();
+            mii.cbSize = std::mem::size_of::<MENUITEMINFOW>() as u32;
+            mii.fMask = MIIM_BITMAP;
+            mii.hbmpItem = new_bmp;
+            SetMenuItemInfoW(self.menus[SETTINGS_MENU], IDM_CHECK_UPDATES as u32, 0, &mii);
+            if !old.is_null() {
+                DeleteObject(old);
+            }
+        }
+    }
+
+    /// A finished update check. The startup check stays subtle: a dot on the
+    /// settings gear (dismissed when clicked, until restart) and a dot on
+    /// Settings › Check for updates. A manual check always answers.
+    fn update_result(&mut self, outcome: update::Outcome, manual: bool) {
+        use update::Outcome::*;
+        let current = update::current();
+        if manual {
+            self.set_message("");
+        }
+        match (outcome, manual) {
+            (Available { .. }, false) => {
+                self.update_available = true;
+                self.chrome.update_dot = true;
+                self.sync_update_menu_dot();
+                self.invalidate_chrome();
+            }
+            (Available { version, url }, true) => {
+                self.update_available = true;
+                self.sync_update_menu_dot();
+                let text = format!("{APP_NAME} {version} is available. You have {current}.\n\nThe download page has the installer and the portable version.");
+                if dialogs::message_box(self.hwnd, "Update available", &text, &[("&Download", IDOK), ("Later", IDCANCEL)]) == IDOK {
+                    open_url(self.hwnd, &url);
+                }
+            }
+            (UpToDate, true) => {
+                self.update_available = false;
+                self.chrome.update_dot = false;
+                self.sync_update_menu_dot();
+                self.invalidate_chrome();
+                let text = format!("You're up to date. {APP_NAME} {current} is the latest version.");
+                dialogs::message_box(self.hwnd, "Check for updates", &text, &[("OK", IDOK)]);
+            }
+            (Failed(e), true) => {
+                let text = format!("Couldn't check for updates.\n\n{e}");
+                dialogs::message_box(self.hwnd, "Check for updates", &text, &[("OK", IDOK)]);
+            }
+            _ => {}
+        }
+    }
+
+    fn sel(&self) -> (usize, usize) {
+        let (mut s, mut e) = (0u32, 0u32);
+        unsafe { SendMessageW(self.edit(), EM_GETSEL, &mut s as *mut u32 as usize, &mut e as *mut u32 as isize) };
+        (s as usize, e as usize)
+    }
+
+    fn replace_sel(&mut self, text: &[u16]) {
+        self.put_text(None, text, Route::Record);
+    }
+
+    /// Replace `range` (None: the selection) with `with`, and give the change
+    /// to the history by `route`. Undo and redo put back the exact text, so
+    /// for them the control does not convert line breaks.
+    fn put_text(&mut self, range: Option<(usize, usize)>, with: &[u16], route: Route) {
+        let e = self.edit();
+        let mut t = with.to_vec();
+        t.push(0);
+        let exact = route != Route::Record;
+        SUPPRESS.with(|f| f.set(true));
+        unsafe {
+            if exact {
+                SendMessageW(e, EM_SETEXTENDEDSTYLE, ES_EX_CONVERT_EOL_ON_PASTE, 0);
+            }
+            if let Some((s, end)) = range {
+                SendMessageW(e, EM_SETSEL, s, end as isize);
+            }
+            SendMessageW(e, EM_REPLACESEL, 0, t.as_ptr() as isize);
+            if exact {
+                SendMessageW(e, EM_SETEXTENDEDSTYLE, ES_EX_CONVERT_EOL_ON_PASTE, ES_EX_CONVERT_EOL_ON_PASTE as isize);
+            }
+        }
+        SUPPRESS.with(|f| f.set(false));
+        self.capture(route);
+    }
+
+    /// Diff the editor text against the tab's copy and give the change to the history.
+    fn capture(&mut self, route: Route) {
+        let e = self.edit();
+        let Some(d) = self.docs.get_mut(self.cur) else { return };
+        let typed = TYPED.with(|t| t.take());
+        let Some(c) = with_edit_text(e, |t| {
+            if let Some((s, end, len, ch)) = typed {
+                if len == d.shadow.len() && s <= end && end <= len && t.len() == len - (end - s) + 1 && t.get(s) == Some(&ch) {
+                    return Some(undo::Change { pos: s, removed: d.shadow[s..end].to_vec(), inserted: vec![ch] });
+                }
+            }
+            undo::diff(&d.shadow, t)
+        }) else {
+            return;
+        };
+        undo::apply(&mut d.shadow, &c);
+        match route {
+            Route::Record => d.hist.record(c),
+            Route::Undone => d.hist.undone(c),
+            Route::Redone => d.hist.redone(c),
+        }
+        // The control's own one-level undo would keep a copy of each deleted text.
+        unsafe { SendMessageW(e, EM_EMPTYUNDOBUFFER, 0, 0) };
+    }
+
+    /// Ctrl+Z / Ctrl+Y: take the last step back.
+    ///
+    /// With word wrap on, the control wraps the text again from the change to
+    /// the end for EM_REPLACESEL, WM_UNDO, Enter and Delete: 85 ms on 500 KB.
+    /// Only a typed character and Backspace wrap a few lines (3 to 5 ms). So a
+    /// short step of plain characters goes back as Backspaces and typed
+    /// characters; a longer step uses EM_REPLACESEL.
+    fn undo(&mut self, redo: bool) {
+        let d = self.doc_mut();
+        let Some(c) = (if redo { d.hist.pop_redo() } else { d.hist.pop_undo() }) else { return };
+        let e = self.edit();
+        let route = if redo { Route::Redone } else { Route::Undone };
+        // No line break (one Backspace takes CR LF) and no surrogate (one may take a pair).
+        let plain = |t: &[u16]| t.len() <= 32 && t.iter().all(|&ch| (ch >= 32 || ch == 9) && !(0xD800..0xE000).contains(&ch));
+        if plain(&c.inserted) && plain(&c.removed) {
+            let end = c.pos + c.inserted.len();
+            SUPPRESS.with(|f| f.set(true));
+            unsafe {
+                SendMessageW(e, EM_SETSEL, end, end as isize);
+                for _ in 0..c.inserted.len() {
+                    SendMessageW(e, WM_CHAR, 8, 1);
+                }
+                for &ch in &c.removed {
+                    SendMessageW(e, WM_CHAR, ch as usize, 1);
+                }
+            }
+            SUPPRESS.with(|f| f.set(false));
+            self.capture(route);
+        } else {
+            self.put_text(Some((c.pos, c.pos + c.inserted.len())), &c.removed, route);
+        }
+        unsafe {
+            // The text that came back is selected, like the control's own undo.
+            SendMessageW(e, EM_SETSEL, c.pos, (c.pos + c.removed.len()) as isize);
+            SendMessageW(e, EM_SCROLLCARET, 0, 0);
+            SendMessageW(e, EM_SETMODIFY, self.doc().hist.modified() as usize, 0);
+        }
+        self.update_title();
+        self.update_status();
+        self.fit_scrollbars();
+    }
+
+    /// Delete with no selection, before a plain character: a step right and a
+    /// Backspace. False: let the control do it (a line break or a surrogate is next).
+    fn fast_delete(&mut self) -> bool {
+        let (s, e) = self.sel();
+        let next = self.doc().shadow.get(s).copied();
+        if s != e || !next.is_some_and(|ch| (ch >= 32 || ch == 9) && !(0xD800..0xE000).contains(&ch)) {
+            return false;
+        }
+        unsafe {
+            SendMessageW(self.edit(), EM_SETSEL, s + 1, (s + 1) as isize);
+            SendMessageW(self.edit(), WM_CHAR, 8, 1);
+        }
+        true
+    }
+
+    /// Replace a range and select the result, as one undo step.
+    fn apply_edit(&mut self, ed: lines::Edit) {
+        self.doc_mut().hist.seal();
+        self.put_text(Some((ed.start, ed.end)), &ed.with, Route::Record);
+        self.doc_mut().hist.seal();
+        unsafe {
+            SendMessageW(self.edit(), EM_SETSEL, ed.sel.0, ed.sel.1 as isize);
+            SendMessageW(self.edit(), EM_SCROLLCARET, 0, 0);
+        }
+    }
+
+    /// Edit › Format JSON: the whole text, as one undo step. Text that is not
+    /// JSON stays as it is, and the caret goes to where it stops being JSON.
+    fn format_json(&mut self) {
+        let t = &self.doc().shadow;
+        match json::format(t, json::eol_of(t)) {
+            Ok(f) if f == *t => self.set_message("The JSON is already formatted."),
+            Ok(f) => {
+                let ed = lines::Edit { start: 0, end: t.len(), with: f, sel: (0, 0) };
+                self.apply_edit(ed);
+                self.set_message("");
+            }
+            Err(json::Error::TooBig) => self.set_message("The JSON is nested too deep to format."),
+            Err(json::Error::At(at)) => {
+                let (ln, col) = json::line_col(t, at);
+                unsafe {
+                    SendMessageW(self.edit(), EM_SETSEL, at, at as isize);
+                    SendMessageW(self.edit(), EM_SCROLLCARET, 0, 0);
+                }
+                self.set_message(&format!("Not valid JSON at Ln {ln}, Col {col}."));
+                self.update_status();
+            }
+        }
+    }
+
+    /// Tab and Shift+Tab, from the editor's WM_CHAR. True: handled, no tab
+    /// character. Like VS Code: a selection over lines indents or outdents each
+    /// line, Shift+Tab outdents the caret line, and a text indented with spaces
+    /// gets spaces to the next stop.
+    fn tab_key(&mut self, shift: bool) -> bool {
+        let (s, e) = self.sel();
+        let t = &self.doc().shadow;
+        let (s, e) = (s.min(t.len()), e.min(t.len()));
+        let unit = lines::indent_unit(t);
+        if shift || t[s..e].iter().any(|&c| c == 10 || c == 13) {
+            if let Some(ed) = lines::indent(t, s, e, &unit, shift) {
+                self.apply_edit(ed);
+            }
+            return true;
+        }
+        let col = s - t[..s].iter().rposition(|&c| c == 10 || c == 13).map_or(0, |k| k + 1);
+        match lines::spaces_for_tab(&unit, col) {
+            Some(n) => {
+                self.replace_sel(&vec![32u16; n]);
+                true
+            }
+            None => false,
+        }
+    }
+
+    // ------------------------------------------------------------ tabs
+
+    fn hot_exit_active(&self) -> bool {
+        self.settings.restore_session && self.session_lock.is_some()
+    }
+
+    fn alloc_buf_id(&mut self) -> u64 {
+        let id = self.next_buf_id.max(1);
+        self.next_buf_id = id + 1;
+        id
+    }
+
+    fn schedule_session_save(&mut self) {
+        if !self.restoring_session && self.hot_exit_active() {
+            self.session_dirty = true;
+            unsafe { SetTimer(self.hwnd, SESSION_TIMER, 2000, None) };
+        }
+    }
+
+    fn save_session_now(&mut self) {
+        if !self.hot_exit_active() {
+            return;
+        }
+        unsafe { KillTimer(self.hwnd, SESSION_TIMER) };
+        self.session_dirty = false;
+
+        let mut tabs = Vec::with_capacity(self.docs.len());
+        let mut keep_ids = Vec::with_capacity(self.docs.len());
+        let session_dir = self.session_dir.clone();
+
+        for i in 0..self.docs.len() {
+            let modified = self.doc_modified(i);
+            let d = &mut self.docs[i];
+            let is_non_text_viewer = !d.image_view.is_null()
+                || !d.pdf_view.is_null()
+                || !d.table_view.is_null()
+                || !d.gate.is_null()
+                || d.binary_readonly
+                || d.image_hex_readonly
+                || d.docx_doc.is_some();
+            let text_len = unsafe { GetWindowTextLengthW(d.edit) }.max(0) as usize;
+            let has_untitled_text = d.path.is_none() && text_len > 0;
+            let wants_buffer = !is_non_text_viewer
+                && !d.large_mode
+                && (modified || has_untitled_text)
+                && text_len <= session::MAX_BUFFER_CHARS;
+
+            let mut has_buffer = false;
+            if wants_buffer {
+                if d.saved_buf_rev != Some(d.rev) {
+                    let content = get_edit_text(d.edit);
+                    if content.len() <= session::MAX_BUFFER_CHARS
+                        && session::save_buffer(&session_dir, d.buf_id, &content).is_ok()
+                    {
+                        d.saved_buf_rev = Some(d.rev);
+                        has_buffer = true;
+                    }
+                } else {
+                    has_buffer = true;
+                }
+            } else if d.saved_buf_rev.is_some() {
+                session::remove_buffer(&session_dir, d.buf_id);
+                d.saved_buf_rev = None;
+            }
+            if has_buffer {
+                keep_ids.push(d.buf_id);
+            }
+
+            let (mut sel_start, mut sel_end) = (0u32, 0u32);
+            let first_visible_line = unsafe {
+                SendMessageW(d.edit, EM_GETSEL, &mut sel_start as *mut u32 as usize, &mut sel_end as *mut u32 as isize);
+                SendMessageW(d.edit, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as i32
+            };
+
+            tabs.push(session::TabEntry {
+                buf_id: d.buf_id,
+                path: d.path.clone(),
+                has_buffer,
+                modified,
+                encoding: d.encoding.to_index() as u8,
+                sel_start,
+                sel_end,
+                first_visible_line,
+                zoom: d.zoom,
+                preview_open: d.preview_mode == PreviewMode::Full,
+                split_preview: d.preview_mode == PreviewMode::Split,
+                disk_stamp: session::stamp_to_raw(d.disk_stamp),
+            });
+        }
+
+        let sess = session::Session {
+            active_tab: self.cur,
+            next_buf_id: self.next_buf_id,
+            tabs,
+        };
+        let _ = session::save_manifest(&session_dir, &sess);
+        session::cleanup_orphans(&session_dir, &keep_ids);
+    }
+
+    fn restore_session(&mut self) -> bool {
+        let Some(sess) = session::load_manifest(&self.session_dir) else {
+            return false;
+        };
+        if sess.tabs.is_empty() {
+            return false;
+        }
+        self.restoring_session = true;
+        let mut max_id = sess.next_buf_id.saturating_sub(1);
+        let mut active_target: Option<usize> = None;
+        let mut pending_scrolls: Vec<(usize, i32)> = Vec::new();
+        let mut pending_previews: Vec<(usize, PreviewMode)> = Vec::new();
+
+        for (src_idx, entry) in sess.tabs.into_iter().enumerate() {
+            max_id = max_id.max(entry.buf_id);
+            let enc = Encoding::from_index(entry.encoding as u32).unwrap_or(Encoding::Utf8);
+            let zoom = entry.zoom.clamp(10, 500);
+            let buf_id = if entry.buf_id == 0 {
+                max_id += 1;
+                max_id
+            } else {
+                entry.buf_id
+            };
+
+            let restored_idx = if entry.has_buffer {
+                if let Some(content) = session::load_buffer(&self.session_dir, buf_id) {
+                    let sel = (
+                        (entry.sel_start as usize).min(content.len()),
+                        (entry.sel_end as usize).min(content.len()),
+                    );
+                    let edit = self.make_edit(&content, sel, entry.modified, zoom);
+                    let mut hist = undo::History::default();
+                    hist.reset();
+                    if entry.modified {
+                        hist.forget_saved();
+                    }
+                    let kind = entry.path.as_deref().map_or(DocKind::Text, |p| {
+                        if markdown::is_markdown(p) {
+                            DocKind::Markdown
+                        } else if preview::is_rtf(p) {
+                            DocKind::Rtf
+                        } else if table_view::is_csv_tsv(p) {
+                            DocKind::Csv
+                        } else {
+                            DocKind::Text
+                        }
+                    });
+                    self.docs.push(Doc {
+                        edit,
+                        kind,
+                        preview_mode: PreviewMode::Off,
+                        preview: std::ptr::null_mut(),
+                        image_view: std::ptr::null_mut(),
+                        image_kind: None,
+                        table_view: std::ptr::null_mut(),
+                        pdf_view: std::ptr::null_mut(),
+                        docx_doc: None,
+                        image_hex_readonly: false,
+                        binary_readonly: false,
+                        gate: std::ptr::null_mut(),
+                        pending_gate: None,
+                        large_mode: false,
+                        encoding: enc,
+                        path: entry.path.clone(),
+                        zoom,
+                        details: Vec::new(),
+                        shadow: content,
+                        hist,
+                        brackets: None,
+                        disk_stamp: session::stamp_from_raw(entry.disk_stamp),
+                        follow_tail: false,
+                        rev: 0,
+                        buf_id,
+                        saved_buf_rev: Some(0),
+                    });
+                    let idx = self.docs.len() - 1;
+                    pending_scrolls.push((idx, entry.first_visible_line));
+                    if entry.split_preview && matches!(kind, DocKind::Text | DocKind::Markdown) {
+                        pending_previews.push((idx, PreviewMode::Split));
+                    } else if entry.preview_open && matches!(kind, DocKind::Markdown | DocKind::Rtf) {
+                        pending_previews.push((idx, PreviewMode::Full));
+                    }
+                    Some(idx)
+                } else if let Some(path) = entry.path.filter(|p| std::path::Path::new(p).is_file()) {
+                    self.restore_clean_file(&path, buf_id, enc, zoom, (entry.sel_start, entry.sel_end), entry.first_visible_line, entry.preview_open, entry.split_preview, &mut pending_scrolls, &mut pending_previews)
+                } else {
+                    None
+                }
+            } else if let Some(path) = entry.path {
+                if std::path::Path::new(&path).is_file() {
+                    self.restore_clean_file(&path, buf_id, enc, zoom, (entry.sel_start, entry.sel_end), entry.first_visible_line, entry.preview_open, entry.split_preview, &mut pending_scrolls, &mut pending_previews)
+                } else {
+                    None
+                }
+            } else {
+                self.new_tab();
+                let idx = self.docs.len() - 1;
+                {
+                    let d = &mut self.docs[idx];
+                    d.buf_id = buf_id;
+                    d.encoding = enc;
+                    d.zoom = zoom;
+                }
+                if zoom != 100 {
+                    unsafe { SendMessageW(self.docs[idx].edit, EM_SETZOOM, zoom as usize, 100) };
+                }
+                if entry.split_preview {
+                    pending_previews.push((idx, PreviewMode::Split));
+                }
+                Some(idx)
+            };
+
+            if src_idx == sess.active_tab {
+                active_target = restored_idx;
+            }
+        }
+
+        self.next_buf_id = max_id + 1;
+        if self.docs.is_empty() {
+            self.restoring_session = false;
+            return false;
+        }
+
+        for (idx, mode) in pending_previews {
+            self.switch_to(idx);
+            self.set_preview_mode(mode);
+        }
+
+        let target = active_target.unwrap_or(0).min(self.docs.len() - 1);
+        self.switch_to(target);
+
+        for (idx, line) in pending_scrolls {
+            if line > 0 && idx < self.docs.len() {
+                let e = self.docs[idx].edit;
+                unsafe {
+                    let cur = SendMessageW(e, EM_GETFIRSTVISIBLELINE, 0, 0) as i32;
+                    if line != cur {
+                        SendMessageW(e, EM_LINESCROLL, 0, (line - cur) as isize);
+                    }
+                }
+            }
+        }
+        self.sync_gutter();
+        self.sync_preview_scroll();
+        self.update_status();
+        self.restoring_session = false;
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn restore_clean_file(
+        &mut self,
+        path: &str,
+        buf_id: u64,
+        enc: Encoding,
+        zoom: i32,
+        sel: (u32, u32),
+        first_visible_line: i32,
+        preview_open: bool,
+        split_preview: bool,
+        pending_scrolls: &mut Vec<(usize, i32)>,
+        pending_previews: &mut Vec<(usize, PreviewMode)>,
+    ) -> Option<usize> {
+        self.new_tab();
+        let idx = self.docs.len() - 1;
+        self.docs[idx].buf_id = buf_id;
+        let forced = match route_doc_kind(path) {
+            DocKind::Text | DocKind::Markdown => Some(enc),
+            _ => None,
+        };
+        if !self.load_with_opts(path, forced, false) {
+            let d = self.docs.pop()?;
+            unsafe { DestroyWindow(d.edit) };
+            return None;
+        }
+        let d = &mut self.docs[idx];
+        if d.gate.is_null() && d.image_view.is_null() && d.pdf_view.is_null() && d.table_view.is_null() {
+            let len = d.shadow.len();
+            let s0 = (sel.0 as usize).min(len);
+            let s1 = (sel.1 as usize).min(len);
+            unsafe {
+                SendMessageW(d.edit, EM_SETSEL, s0, s1 as isize);
+            }
+            if zoom != 100 {
+                d.zoom = zoom;
+                unsafe { SendMessageW(d.edit, EM_SETZOOM, zoom as usize, 100) };
+            }
+            pending_scrolls.push((idx, first_visible_line));
+            if split_preview && matches!(d.kind, DocKind::Text | DocKind::Markdown) {
+                pending_previews.push((idx, PreviewMode::Split));
+            } else if preview_open && d.kind == DocKind::Markdown {
+                pending_previews.push((idx, PreviewMode::Full));
+            }
+        }
+        Some(idx)
+    }
+
+    fn new_tab(&mut self) {
+        let buf_id = self.alloc_buf_id();
+        let edit = self.make_edit(&[], (0, 0), false, 100);
+        let mut hist = undo::History::default();
+        hist.reset();
+        self.docs.push(Doc { edit, kind: DocKind::Text, preview_mode: PreviewMode::Off, preview: std::ptr::null_mut(), image_view: std::ptr::null_mut(), image_kind: None, table_view: std::ptr::null_mut(), pdf_view: std::ptr::null_mut(), docx_doc: None, image_hex_readonly: false, binary_readonly: false, gate: std::ptr::null_mut(), pending_gate: None, large_mode: false, encoding: Encoding::Utf8, path: None, zoom: 100, details: Vec::new(), shadow: Vec::new(), hist, brackets: None, disk_stamp: None, follow_tail: false, rev: 0, buf_id, saved_buf_rev: None });
+        self.switch_to(self.docs.len() - 1);
+    }
+
+    fn switch_to(&mut self, i: usize) {
+        self.span_cache.invalidate();
+        if i >= self.docs.len() {
+            return;
+        }
+        self.cur = i;
+        self.bracket_rects = [None, None];
+        unsafe {
+            for (k, d) in self.docs.iter().enumerate() {
+                let has_full_overlay = (d.preview_mode == PreviewMode::Full && !d.preview.is_null())
+                    || !d.image_view.is_null()
+                    || !d.table_view.is_null()
+                    || !d.pdf_view.is_null()
+                    || !d.gate.is_null();
+                if k != i || has_full_overlay {
+                    ShowWindow(d.edit, SW_HIDE);
+                }
+                if k != i && !d.preview.is_null() {
+                    ShowWindow(d.preview, SW_HIDE);
+                }
+                if k != i && !d.image_view.is_null() {
+                    ShowWindow(d.image_view, SW_HIDE);
+                }
+                if k != i && !d.table_view.is_null() {
+                    ShowWindow(d.table_view, SW_HIDE);
+                }
+                if k != i && !d.pdf_view.is_null() {
+                    ShowWindow(d.pdf_view, SW_HIDE);
+                }
+                if k != i && !d.gate.is_null() {
+                    ShowWindow(d.gate, SW_HIDE);
+                }
+            }
+            self.layout();
+            ShowWindow(self.view(), SW_SHOW);
+            if self.is_split_preview() && self.split_preview_shown() {
+                ShowWindow(self.preview(), SW_SHOW);
+            }
+            SendMessageW(self.edit(), EM_SCROLLCARET, 0, 0);
+            SetFocus(self.view());
+        }
+        self.fit_scrollbars();
+        self.update_title();
+        self.invalidate_chrome();
+        self.set_message("");
+        self.update_status();
+        self.schedule_session_save();
+    }
+
+    /// Untouched Untitled tab: Open and drag-drop reuse it instead of adding a tab.
+    fn is_pristine(&self, i: usize) -> bool {
+        let d = &self.docs[i];
+        d.path.is_none() && !self.doc_modified(i) && unsafe { GetWindowTextLengthW(d.edit) } == 0
+    }
+
+    /// false = the user cancelled the save prompt.
+    fn close_tab(&mut self, i: usize) -> bool {
+        if i >= self.docs.len() {
+            return true;
+        }
+        if self.docs.len() == 1 && self.hot_exit_active() {
+            self.save_session_now();
+            self.quit();
+            return true;
+        }
+        if self.doc_modified(i) {
+            self.switch_to(i);
+            if !self.check_save() {
+                return false;
+            }
+        }
+        if self.docs.len() == 1 {
+            // Closing the last tab closes the window, as in Windows 11.
+            self.quit();
+            return true;
+        }
+        let d = self.docs.remove(i);
+        if self.hot_exit_active() {
+            session::remove_buffer(&self.session_dir, d.buf_id);
+        }
+        unsafe {
+            DestroyWindow(d.edit);
+            if !d.preview.is_null() {
+                DestroyWindow(d.preview);
+            }
+            if !d.image_view.is_null() {
+                DestroyWindow(d.image_view);
+            }
+            if !d.table_view.is_null() {
+                DestroyWindow(d.table_view);
+            }
+            if !d.pdf_view.is_null() {
+                DestroyWindow(d.pdf_view);
+            }
+            if !d.gate.is_null() {
+                DestroyWindow(d.gate);
+            }
+        }
+        let next = if self.cur > i { self.cur - 1 } else { self.cur.min(self.docs.len() - 1) };
+        self.switch_to(next);
+        self.schedule_session_save();
+        true
+    }
+
+    /// Ask about every modified tab; false = cancelled, or already asking.
+    fn confirm_close_all(&mut self) -> bool {
+        if CLOSING.with(|c| c.replace(true)) {
+            return false;
+        }
+        let mut ok = true;
+        for i in 0..self.docs.len() {
+            if self.doc_modified(i) {
+                self.switch_to(i);
+                if !self.check_save() {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        CLOSING.with(|c| c.set(false));
+        ok
+    }
+
+    fn quit(&mut self) {
+        unsafe { KillTimer(self.hwnd, SESSION_TIMER) };
+        self.save_placement();
+        self.settings.save();
+        unsafe { DestroyWindow(self.hwnd) };
+    }
+
+    fn cycle_tab(&mut self, forward: bool) {
+        let n = self.docs.len();
+        self.switch_to(if forward { (self.cur + 1) % n } else { (self.cur + n - 1) % n });
+    }
+
+    /// Show the active tab as formatted Markdown (on) or as its text (off).
+    pub(super) fn set_preview(&mut self, on: bool) {
+        self.set_preview_mode(if on { PreviewMode::Full } else { PreviewMode::Off });
+    }
+
+    fn set_preview_mode(&mut self, mode: PreviewMode) {
+        let same_mode = self.doc().preview_mode == mode;
+        let same_ctrl = (mode == PreviewMode::Off) == self.preview().is_null();
+        if same_mode && same_ctrl {
+            return;
+        }
+        unsafe {
+            if mode != PreviewMode::Off {
+                // Find and Replace act on the hidden text in Full preview: close them.
+                if mode == PreviewMode::Full && !self.find_dlg.is_null() {
+                    DestroyWindow(self.find_dlg);
+                }
+                self.doc_mut().preview_mode = mode;
+                if self.preview().is_null() {
+                    let p = preview::create(self.hwnd, PREVIEW_ID);
+                    SetWindowSubclass(p, Some(preview_subclass), 1, 0);
+                    theme::apply_control(p, "DarkMode_Explorer");
+                    let zoom = self.doc().zoom;
+                    if zoom != 100 {
+                        SendMessageW(p, EM_SETZOOM, zoom as usize, 100);
+                    }
+                    SetWindowPos(self.status.hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    self.doc_mut().preview = p;
+                }
+                // Laid out first: the render fits the boxes and tables to the width.
+                self.layout();
+                self.render_preview(self.cur);
+            } else {
+                KillTimer(self.hwnd, LIVE_PREVIEW_TIMER);
+                self.doc_mut().preview_mode = PreviewMode::Off;
+                // Cleared first: destroying the focused preview sends WM_SETFOCUS, which focuses view().
+                let p = std::mem::replace(&mut self.doc_mut().preview, std::ptr::null_mut());
+                if !p.is_null() {
+                    DestroyWindow(p);
+                }
+            }
+        }
+        self.switch_to(self.cur);
+        if mode == PreviewMode::Split {
+            self.sync_preview_scroll();
+            self.fit_scrollbars();
+        }
+    }
+
+    /// Show tab `i`'s text in its preview, at the preview's width.
+    fn render_preview(&self, i: usize) {
+        let d = &self.docs[i];
+        if !d.preview.is_null() {
+            match d.kind {
+                DocKind::Rtf => {
+                    let raw = String::from_utf16_lossy(&get_edit_text(d.edit));
+                    preview::render_rtf_stream(d.preview, raw.as_bytes());
+                }
+                DocKind::Docx => {
+                    if let Some(ref doc) = d.docx_doc {
+                        preview::render_docx(d.preview, doc);
+                    }
+                }
+                _ => {
+                    let dir = d.path.as_deref().and_then(|p| std::path::Path::new(p).parent());
+                    preview::render(d.preview, &String::from_utf16_lossy(&get_edit_text(d.edit)), dir, &d.details);
+                }
+            }
+        }
+    }
+
+    pub(super) fn clear_image_and_gate(&mut self) {
+        let iv = std::mem::replace(&mut self.doc_mut().image_view, std::ptr::null_mut());
+        if !iv.is_null() {
+            unsafe { DestroyWindow(iv) };
+        }
+        let tv = std::mem::replace(&mut self.doc_mut().table_view, std::ptr::null_mut());
+        if !tv.is_null() {
+            unsafe { DestroyWindow(tv) };
+        }
+        let pdf = std::mem::replace(&mut self.doc_mut().pdf_view, std::ptr::null_mut());
+        if !pdf.is_null() {
+            unsafe { DestroyWindow(pdf) };
+        }
+        let g = std::mem::replace(&mut self.doc_mut().gate, std::ptr::null_mut());
+        if !g.is_null() {
+            unsafe { DestroyWindow(g) };
+        }
+        let d = self.doc_mut();
+        d.kind = DocKind::Text;
+        d.image_kind = None;
+        d.docx_doc = None;
+        d.image_hex_readonly = false;
+        d.binary_readonly = false;
+        d.pending_gate = None;
+    }
+
+    pub(super) fn show_gate(&mut self, path: &str, size: u64, kind: gate::GateKind, forced: Option<Encoding>) {
+        let g = gate::create(self.hwnd, path, size, kind);
+        let d = self.doc_mut();
+        d.path = Some(path.to_string());
+        d.gate = g;
+        d.pending_gate = Some((path.to_string(), forced, kind));
+        d.large_mode = true;
+        self.switch_to(self.cur);
+        self.follow_tab();
+    }
+
+    fn open_gated(&mut self, gate_hwnd: HWND) {
+        let Some(idx) = self.docs.iter().position(|d| d.gate == gate_hwnd) else { return };
+        self.switch_to(idx);
+        let Some((path, forced, kind)) = self.doc_mut().pending_gate.take() else { return };
+        if forced.is_none() {
+            if let Some(ik) = image_view::detect(&path) {
+                self.clear_image_and_gate();
+                let _ = self.load_image(&path, ik);
+                return;
+            }
+        }
+        if self.load_text(&path, forced, true) && matches!(kind, gate::GateKind::Binary { .. }) {
+            unsafe { SendMessageW(self.edit(), EM_SETREADONLY, 1, 0) };
+            self.doc_mut().binary_readonly = true;
+            self.update_status();
+        }
+    }
+
+    fn open_gated_hex(&mut self, gate_hwnd: HWND) {
+        let Some(idx) = self.docs.iter().position(|d| d.gate == gate_hwnd) else { return };
+        self.switch_to(idx);
+        let Some((path, _forced, _kind)) = self.doc_mut().pending_gate.take() else { return };
+        let total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let mut buf = Vec::with_capacity(65536.min(total as usize));
+        if let Ok(f) = std::fs::File::open(&path) {
+            use std::io::Read;
+            let _ = f.take(65536).read_to_end(&mut buf);
+        } else {
+            self.error(&format!("Could not read {path}"));
+            return;
+        }
+        self.clear_image_and_gate();
+        let hex = image_view::format_hex_with_total(&buf, total, 65536);
+        let mut content: Vec<u16> = hex.encode_utf16().collect();
+        content.push(0);
+        unsafe {
+            SendMessageW(self.edit(), EM_SETREADONLY, 0, 0);
+            SetWindowTextW(self.edit(), content.as_ptr());
+            SendMessageW(self.edit(), EM_SETMODIFY, 0, 0);
+            SendMessageW(self.edit(), EM_SETREADONLY, 1, 0);
+        }
+        content.pop();
+        let d = self.doc_mut();
+        d.path = Some(path.clone());
+        d.encoding = Encoding::Utf8;
+        d.large_mode = true;
+        d.image_hex_readonly = true;
+        d.binary_readonly = false;
+        d.shadow = content;
+        d.disk_stamp = file_stamp(&path);
+        d.hist.reset();
+        settings::add_recent(&path);
+        add_to_shell_recent(&path);
+        self.switch_to(self.cur);
+        self.follow_tab();
+    }
+
+    fn close_gated(&mut self, gate_hwnd: HWND) {
+        let Some(idx) = self.docs.iter().position(|d| d.gate == gate_hwnd) else { return };
+        self.close_tab(idx);
+    }
+
+    fn toggle_table_view(&mut self) {
+        if self.doc().kind != DocKind::Csv {
+            return;
+        }
+        if !self.table_view().is_null() {
+            let tv = std::mem::replace(&mut self.doc_mut().table_view, std::ptr::null_mut());
+            unsafe { DestroyWindow(tv) };
+            self.switch_to(self.cur);
+        } else {
+            let text = String::from_utf16_lossy(&get_edit_text(self.edit()));
+            let path = self.doc().path.as_deref().unwrap_or("data.csv");
+            let model = table_view::parse_csv_tsv(&text, path);
+            let tv = table_view::create(self.hwnd, model);
+            self.doc_mut().table_view = tv;
+            self.switch_to(self.cur);
+        }
+    }
+
+    fn toggle_image_view(&mut self) {
+        let Some(kind) = self.doc().image_kind else { return };
+        let Some(path) = self.doc().path.clone() else { return };
+        if !self.image_view().is_null() {
+            let iv = std::mem::replace(&mut self.doc_mut().image_view, std::ptr::null_mut());
+            unsafe { DestroyWindow(iv) };
+            let bytes = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.error(&format!("{path}\n{e}"));
+                    return;
+                }
+            };
+            let (content, readonly) = if kind.is_svg() {
+                let enc = encoding::detect(&bytes);
+                let mut c = encoding::decode(&bytes, enc);
+                nul_to_space(&mut c);
+                self.doc_mut().encoding = enc;
+                (c, false)
+            } else {
+                let hex = image_view::format_hex(&bytes, 256 * 1024);
+                (hex.encode_utf16().collect::<Vec<u16>>(), true)
+            };
+            let e = self.edit();
+            unsafe {
+                SendMessageW(e, WM_SETREDRAW, 0, 0);
+                SUPPRESS.with(|f| f.set(true));
+                SendMessageW(e, EM_SETREADONLY, 0, 0);
+                set_edit_text(e, &content);
+                SendMessageW(e, EM_SETREADONLY, readonly as usize, 0);
+                SUPPRESS.with(|f| f.set(false));
+                SendMessageW(e, EM_EMPTYUNDOBUFFER, 0, 0);
+                SendMessageW(e, EM_SETMODIFY, 0, 0);
+                SendMessageW(e, EM_SETSEL, 0, 0);
+                SendMessageW(e, EM_SCROLLCARET, 0, 0);
+                SendMessageW(e, WM_SETREDRAW, 1, 0);
+            }
+            self.doc_mut().shadow = content;
+            self.doc_mut().hist.reset();
+            self.doc_mut().image_hex_readonly = readonly;
+            self.switch_to(self.cur);
+        } else {
+            let bytes = if kind.is_svg() {
+                String::from_utf16_lossy(&get_edit_text(self.edit())).into_bytes()
+            } else {
+                match std::fs::read(&path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.error(&format!("{path}\n{e}"));
+                        return;
+                    }
+                }
+            };
+            unsafe { SendMessageW(self.edit(), EM_SETREADONLY, 0, 0) };
+            self.doc_mut().image_hex_readonly = false;
+            self.doc_mut().image_view = image_view::create(self.hwnd, kind, &bytes);
+            self.switch_to(self.cur);
+        }
+    }
+
+    fn refresh_default_btn(&mut self) {
+        let show = !assoc::is_default_txt();
+        if self.chrome.show_default_btn != show {
+            self.chrome.show_default_btn = show;
+            self.invalidate_chrome();
+        }
+    }
+
+    /// A link clicked in the preview: web links go to the browser, Markdown files open in a tab.
+    fn open_link(&mut self, url: &str) {
+        let dir = self.doc().path.as_deref().and_then(|p| std::path::Path::new(p).parent()).map(|d| d.to_path_buf());
+        match markdown::resolve(url, dir.as_deref()) {
+            markdown::Target::Web(u) => open_url(self.hwnd, &u),
+            markdown::Target::File(p) => {
+                // Normalized, so the already-open check in open_path matches.
+                let p = std::path::absolute(&p).unwrap_or(p).to_string_lossy().into_owned();
+                if std::path::Path::new(&p).is_file() {
+                    self.open_path(&p, None);
+                } else {
+                    self.error(&format!("Cannot find the {p} file."));
+                }
+            }
+            markdown::Target::Details(n) => {
+                let d = self.doc_mut();
+                match d.details.iter().position(|&k| k == n) {
+                    Some(k) => drop(d.details.remove(k)),
+                    None => d.details.push(n),
+                }
+                self.render_preview(self.cur);
+            }
+            markdown::Target::Nothing => {}
+        }
+    }
+
+    // ------------------------------------------------------------ view
+
+    fn set_zoom(&mut self, pct: i32) {
+        let z = pct.clamp(10, 500);
+        self.doc_mut().zoom = z;
+        unsafe { SendMessageW(self.edit(), EM_SETZOOM, z as usize, 100) };
+        self.pad_edit(self.edit());
+        let p = self.preview();
+        if !p.is_null() {
+            unsafe { SendMessageW(p, EM_SETZOOM, z as usize, 100) };
+            self.pad_edit(p);
+            if preview::width_changed(p) {
+                self.render_preview(self.cur);
+            }
+        }
+        self.fit_scrollbars();
+        self.sync_gutter();
+        self.update_status();
+        self.schedule_session_save();
+    }
+
+    /// The control zooms itself on Ctrl+wheel; read back what it chose, and
+    /// give the tab's other control (editor or preview) the same zoom.
+    fn sync_zoom_from(&mut self, ctrl: HWND) {
+        let (mut num, mut den) = (0i32, 0i32);
+        unsafe { SendMessageW(ctrl, EM_GETZOOM, &mut num as *mut i32 as usize, &mut den as *mut i32 as isize) };
+        self.set_zoom(if num > 0 && den > 0 { (num * 100 + den / 2) / den } else { 100 });
+    }
+
+    fn toggle_wrap(&mut self) {
+        self.settings.wrap = !self.settings.wrap;
+        for i in 0..self.docs.len() {
+            let old = self.docs[i].edit;
+            let content = get_edit_text(old);
+            let (mut s, mut e) = (0u32, 0u32);
+            unsafe { SendMessageW(old, EM_GETSEL, &mut s as *mut u32 as usize, &mut e as *mut u32 as isize) };
+            let edit = self.make_edit(&content, (s as usize, e as usize), self.doc_modified(i), self.docs[i].zoom);
+            self.docs[i].edit = edit;
+            unsafe { DestroyWindow(old) };
+        }
+        self.switch_to(self.cur);
+    }
+
+    fn choose_font(&mut self) {
+        unsafe {
+            let mut lf: LOGFONTW = std::mem::zeroed();
+            lf.lfHeight = -muldiv(self.settings.point_size, 96, 720);
+            lf.lfWeight = self.settings.weight;
+            lf.lfItalic = self.settings.italic as u8;
+            lf.lfCharSet = self.settings.charset;
+            for (d, s) in lf.lfFaceName.iter_mut().zip(self.settings.face.encode_utf16().take(31)) {
+                *d = s;
+            }
+            let mut cf: CHOOSEFONTW = std::mem::zeroed();
+            cf.lStructSize = std::mem::size_of::<CHOOSEFONTW>() as u32;
+            cf.hwndOwner = self.hwnd;
+            cf.lpLogFont = &mut lf;
+            cf.Flags = CF_INITTOLOGFONTSTRUCT | CF_SCREENFONTS | CF_NOVERTFONTS | CF_ENABLEHOOK;
+            cf.lpfnHook = Some(font_hook);
+            // The font dialog reasons in 96-DPI points; keep it system-aware like Notepad does.
+            let prev = windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(-2isize as _);
+            let ok = ChooseFontW(&mut cf) != 0;
+            windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(prev);
+            if !ok {
+                return;
+            }
+            let len = lf.lfFaceName.iter().position(|&c| c == 0).unwrap_or(32);
+            self.settings.face = String::from_utf16_lossy(&lf.lfFaceName[..len]);
+            self.settings.point_size = cf.iPointSize.max(10);
+            self.settings.weight = lf.lfWeight;
+            self.settings.italic = lf.lfItalic != 0;
+            self.settings.charset = lf.lfCharSet;
+            self.make_font();
+        }
+    }
+
+    fn toggle_dark(&mut self) {
+        self.settings.dark = !self.settings.dark;
+        theme::set_app_dark(self.settings.dark);
+        if self.update_available {
+            self.sync_update_menu_dot();
+        }
+        theme::apply_window(self.hwnd);
+        self.explorer.apply_theme();
+        for (i, d) in self.docs.iter().enumerate() {
+            theme::apply_control(d.edit, "DarkMode_Explorer");
+            if !d.preview.is_null() {
+                theme::apply_control(d.preview, "DarkMode_Explorer");
+                self.render_preview(i);
+            }
+            if !d.table_view.is_null() {
+                table_view::retheme(d.table_view);
+            }
+            if !d.pdf_view.is_null() {
+                pdf_view::retheme(d.pdf_view);
+            }
+        }
+        // A new theme resets the control's text rect: put the inset back.
+        for k in 0..self.docs.len() {
+            self.pad_edit(self.docs[k].edit);
+        }
+        unsafe {
+            if !self.find_dlg.is_null() {
+                theme::apply_dialog(self.find_dlg);
+                RedrawWindow(self.find_dlg, std::ptr::null(), std::ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME | RDW_ERASE);
+            }
+            RedrawWindow(self.hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME | RDW_ERASE);
+        }
+    }
+
+    fn save_placement(&mut self) {
+        unsafe {
+            let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+            wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            if GetWindowPlacement(self.hwnd, &mut wp) != 0 {
+                let r = wp.rcNormalPosition;
+                self.settings.window = Some((r.left, r.top, r.right - r.left, r.bottom - r.top));
+                self.settings.maximized = wp.showCmd == SW_SHOWMAXIMIZED as u32;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ menus
+
+    /// Drop a menu-bar popup under its button. Left/Right and hovering another
+    /// button move along the bar, like a real menu bar.
+    fn track_menu(&mut self, first: usize, from_keyboard: bool) {
+        let mut i = first;
+        let mut keyboard = from_keyboard;
+        let mut picked;
+        loop {
+            if i == SETTINGS_MENU && self.chrome.update_dot {
+                self.chrome.update_dot = false;
+            }
+            self.chrome.open_menu = Some(i);
+            self.chrome.show_accel = keyboard;
+            self.chrome.hover = Hit::Nothing;
+            self.invalidate_chrome();
+            unsafe { UpdateWindow(self.hwnd) };
+            let l = self.chrome_layout();
+            let mut r = l.menus[i];
+            unsafe { MapWindowPoints(self.hwnd, std::ptr::null_mut(), (&mut r as *mut RECT).cast(), 2) };
+            NAV.with(|n| n.set(MenuNav { current: i, ..Default::default() }));
+            unsafe {
+                let hook = SetWindowsHookExW(WH_MSGFILTER, Some(menu_filter), std::ptr::null_mut(), GetCurrentThreadId());
+                if keyboard {
+                    PostMessageW(self.hwnd, WM_KEYDOWN, VK_DOWN as usize, 0); // highlight the first item
+                }
+                let tpm = TPMPARAMS { cbSize: std::mem::size_of::<TPMPARAMS>() as u32, rcExclude: r };
+                let (align, x) = if i == SETTINGS_MENU { (TPM_RIGHTALIGN, r.right) } else { (TPM_LEFTALIGN, r.left) };
+                picked = TrackPopupMenuEx(self.menus[i], align | TPM_TOPALIGN | TPM_VERTICAL | TPM_RETURNCMD, x, r.bottom, self.hwnd, &tpm);
+                UnhookWindowsHookEx(hook);
+            }
+            let state = nav();
+            match state.next {
+                Some(n) if picked == 0 => {
+                    i = n;
+                    keyboard = state.from_keyboard;
+                }
+                _ => break,
+            }
+        }
+        self.chrome.open_menu = None;
+        self.chrome.show_accel = false;
+        self.invalidate_chrome();
+        if picked != 0 {
+            self.command(picked as u16);
+        }
+    }
+
+    /// Fill File › Recent files from the registry; another window may have changed it.
+    fn fill_recent_menu(&self) {
+        unsafe {
+            let m = self.recent_menu;
+            while DeleteMenu(m, 0, MF_BYPOSITION) != 0 {}
+            let list = settings::recent();
+            if list.is_empty() {
+                let w = wide("No recent files");
+                AppendMenuW(m, MF_STRING | MF_GRAYED, 0, w.as_ptr());
+                return;
+            }
+            for (i, path) in list.iter().enumerate() {
+                // "&1" .. "&9", then "1&0"; a long path keeps its drive and file name.
+                let mut short = [0u16; 64];
+                let wpath = wide(path);
+                let shown = if PathCompactPathExW(short.as_mut_ptr(), wpath.as_ptr(), short.len() as u32, 0) != 0 {
+                    String::from_utf16_lossy(&short[..short.iter().position(|&c| c == 0).unwrap_or(0)])
+                } else {
+                    path.clone()
+                };
+                let n = i + 1;
+                let key = if n < 10 { format!("&{n}") } else { format!("{}&{}", n / 10, n % 10) };
+                let w = wide(&format!("{key}  {}", shown.replace('&', "&&")));
+                AppendMenuW(m, MF_STRING, (IDM_RECENT as usize) + i, w.as_ptr());
+            }
+            AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
+            let w = wide("&Clear recent files");
+            AppendMenuW(m, MF_STRING, IDM_CLEAR_RECENT as usize, w.as_ptr());
+        }
+    }
+
+    fn open_recent(&mut self, i: usize) {
+        let Some(path) = settings::recent().get(i).cloned() else { return };
+        let p = std::path::Path::new(&path);
+        if !p.is_file() {
+            // An unplugged drive or an offline share keeps its entry. Only a file
+            // missing from a folder that is there is removed.
+            if p.parent().is_some_and(|d| d.is_dir()) {
+                settings::remove_recent(&path);
+                self.error(&format!("Cannot find the {path} file.\n\nIt was removed from the recent files."));
+            } else {
+                self.error(&format!("Cannot find the {path} file."));
+            }
+            return;
+        }
+        self.open_path(&path, None);
+    }
+
+    fn init_menu(&self, menu: HMENU) {
+        if menu == self.recent_menu {
+            self.fill_recent_menu();
+            return;
+        }
+        unsafe {
+            let e = self.edit();
+            // Full preview is read-only: only Copy and Select all act on it.
+            let editing = !self.is_full_preview();
+            let (mut s, mut end) = (0u32, 0u32);
+            SendMessageW(self.view(), EM_GETSEL, &mut s as *mut u32 as usize, &mut end as *mut u32 as isize);
+            let has_sel = end > s;
+            let has_text = editing && GetWindowTextLengthW(e) > 0;
+            let en = |id: u16, on: bool| {
+                EnableMenuItem(menu, id as u32, MF_BYCOMMAND | if on { MF_ENABLED } else { MF_GRAYED });
+            };
+            let ck = |id: u16, on: bool| {
+                CheckMenuItem(menu, id as u32, MF_BYCOMMAND | if on { MF_CHECKED } else { MF_UNCHECKED });
+            };
+            en(IDM_UNDO, editing && self.doc().hist.can_undo());
+            en(IDM_REDO, editing && self.doc().hist.can_redo());
+            en(IDM_DUPLICATE, editing);
+            en(IDM_FORMAT_JSON, has_text);
+            en(IDM_CUT, editing && has_sel);
+            en(IDM_COPY, has_sel);
+            en(IDM_DELETE, editing && has_sel);
+            en(IDM_PASTE, editing && IsClipboardFormatAvailable(13 /* CF_UNICODETEXT */) != 0);
+            en(IDM_GOTO, editing);
+            en(IDM_TIME_DATE, editing);
+            ck(IDM_PREVIEW, self.is_full_preview());
+            let can_split = matches!(self.doc().kind, DocKind::Text | DocKind::Markdown) && self.gate().is_null() && self.image_view().is_null();
+            en(IDM_SPLIT_PREVIEW, can_split);
+            ck(IDM_SPLIT_PREVIEW, self.is_split_preview());
+            en(IDM_FIND, has_text);
+            en(IDM_FIND_NEXT, has_text);
+            en(IDM_FIND_PREV, has_text);
+            en(IDM_REPLACE, has_text);
+            en(IDM_PIN, self.doc().path.is_some());
+            ck(IDM_WRAP, self.settings.wrap);
+            ck(IDM_SYNTAX, self.settings.syntax);
+            en(IDM_FOLLOW_TAIL, self.doc().path.is_some());
+            ck(IDM_FOLLOW_TAIL, self.doc().follow_tail);
+            ck(IDM_LINE_NUMBERS, self.settings.line_numbers);
+            ck(IDM_STATUS_BAR, self.settings.status_bar);
+            ck(IDM_DARK, self.settings.dark);
+            ck(IDM_AUTO_UPDATES, self.settings.check_updates);
+            ck(IDM_AUTO_FORMAT_JSON, self.settings.format_json);
+            ck(IDM_RESTORE_SESSION, self.settings.restore_session);
+            ck(IDM_FOLDER_PANE, self.pane_on());
+            en(IDM_REVEAL_FILE, self.doc().path.is_some());
+        }
+    }
+
+    fn command(&mut self, id: u16) {
+        if self.focus_in_tree() {
+            // Accelerators typed in the folder pane: F5 refreshes it, Ctrl+A selects
+            // the name being renamed. Neither reaches the hidden editor.
+            match id {
+                IDM_TIME_DATE => return self.explorer.refresh_all(),
+                // In the rename box, Ctrl+Z is its own undo; the hidden editor gets nothing.
+                IDM_UNDO => {
+                    let f = unsafe { GetFocus() };
+                    if f != self.explorer.hwnd {
+                        unsafe { SendMessageW(f, WM_UNDO, 0, 0) };
+                    }
+                    return;
+                }
+                IDM_REDO | IDM_DUPLICATE | IDM_FORMAT_JSON => return,
+                IDM_SELECT_ALL => {
+                    let f = unsafe { GetFocus() };
+                    if f != self.explorer.hwnd {
+                        unsafe { SendMessageW(f, EM_SETSEL, 0, -1) };
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if (explorer::CMD_FIRST..=explorer::CMD_LAST).contains(&id) {
+            return self.tree_command(id);
+        }
+        const EDITING_ONLY: [u16; 13] = [IDM_UNDO, IDM_REDO, IDM_DUPLICATE, IDM_FORMAT_JSON, IDM_CUT, IDM_PASTE, IDM_DELETE, IDM_FIND, IDM_FIND_NEXT, IDM_FIND_PREV, IDM_REPLACE, IDM_GOTO, IDM_TIME_DATE];
+        if self.is_full_preview() && EDITING_ONLY.contains(&id) {
+            return; // an accelerator: the menu items are greyed out
+        }
+        let e = self.view();
+        unsafe {
+            match id {
+                IDM_NEW => self.new_tab(),
+                IDM_NEW_WINDOW => {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = std::process::Command::new(exe).spawn();
+                    }
+                }
+                IDM_OPEN => self.open(),
+                IDM_SAVE => {
+                    self.save();
+                }
+                IDM_SAVE_AS => {
+                    self.save_as();
+                }
+                IDM_SAVE_ALL => self.save_all(),
+                IDM_PAGE_SETUP => {
+                    if let Some(m) = print::page_setup(self.hwnd, self.settings.margins) {
+                        self.settings.margins = m;
+                    }
+                }
+                IDM_PRINT => self.print(true),
+                IDM_CLOSE_TAB => {
+                    self.close_tab(self.cur);
+                }
+                IDM_CLOSE_WINDOW | IDM_EXIT => {
+                    PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
+                }
+                IDM_NEXT_TAB => self.cycle_tab(true),
+                IDM_PREV_TAB => self.cycle_tab(false),
+                IDM_UNDO => self.undo(false),
+                IDM_REDO => self.undo(true),
+                IDM_DUPLICATE => {
+                    let (s, end) = self.sel();
+                    let t = &self.doc().shadow;
+                    let ed = lines::duplicate(t, s.min(t.len()), end.min(t.len()));
+                    self.apply_edit(ed);
+                }
+                IDM_FORMAT_JSON => self.format_json(),
+                IDM_CUT => {
+                    SendMessageW(e, WM_CUT, 0, 0);
+                }
+                IDM_COPY => {
+                    SendMessageW(e, WM_COPY, 0, 0);
+                }
+                IDM_PASTE => {
+                    SendMessageW(e, WM_PASTE, 0, 0);
+                }
+                IDM_DELETE => {
+                    SendMessageW(e, WM_CLEAR, 0, 0);
+                }
+                IDM_FIND => self.open_find(false),
+                IDM_REPLACE => self.open_find(true),
+                IDM_FIND_NEXT => {
+                    self.find_next(true);
+                }
+                IDM_FIND_PREV => {
+                    self.find_next(false);
+                }
+                IDM_GOTO => self.goto(),
+                IDM_SELECT_ALL => {
+                    SendMessageW(e, EM_SETSEL, 0, -1);
+                }
+                IDM_TIME_DATE => self.replace_sel(&text::timestamp(false)),
+                IDM_WRAP => self.toggle_wrap(),
+                IDM_SYNTAX => {
+                    self.settings.syntax = !self.settings.syntax;
+                    InvalidateRect(self.edit(), std::ptr::null(), 0);
+                }
+                IDM_FOLLOW_TAIL => self.toggle_follow_tail(),
+                IDM_FONT => self.choose_font(),
+                IDM_ZOOM_IN => {
+                    if !self.pdf_view().is_null() {
+                        pdf_view::zoom_in(self.pdf_view());
+                    } else {
+                        self.set_zoom(self.doc().zoom + 10);
+                    }
+                }
+                IDM_ZOOM_OUT => {
+                    if !self.pdf_view().is_null() {
+                        pdf_view::zoom_out(self.pdf_view());
+                    } else {
+                        self.set_zoom(self.doc().zoom - 10);
+                    }
+                }
+                IDM_ZOOM_RESET => {
+                    if !self.pdf_view().is_null() {
+                        pdf_view::zoom_fit_width(self.pdf_view());
+                    } else {
+                        self.set_zoom(100);
+                    }
+                }
+                IDM_LINE_NUMBERS => {
+                    self.settings.line_numbers = !self.settings.line_numbers;
+                    self.layout();
+                    self.invalidate_chrome();
+                }
+                IDM_STATUS_BAR => {
+                    self.settings.status_bar = !self.settings.status_bar;
+                    self.layout();
+                    self.update_status();
+                }
+                IDM_DARK => self.toggle_dark(),
+                IDM_ABOUT => dialogs::about(self.hwnd),
+                IDM_CHECK_UPDATES | status::MESSAGE_CLICKED => {
+                    self.set_message("Checking for updates…");
+                    update::check_async(self.hwnd, true);
+                }
+                IDM_AUTO_UPDATES => self.settings.check_updates = !self.settings.check_updates,
+                IDM_AUTO_FORMAT_JSON => self.settings.format_json = !self.settings.format_json,
+                IDM_RESTORE_SESSION => {
+                    self.settings.restore_session = !self.settings.restore_session;
+                    if self.settings.restore_session {
+                        if self.session_lock.is_none() {
+                            self.session_lock = session::SessionLock::try_acquire(&self.session_dir);
+                        }
+                        self.save_session_now();
+                    } else {
+                        KillTimer(self.hwnd, SESSION_TIMER);
+                        self.session_dirty = false;
+                        if self.session_lock.is_some() {
+                            session::clear_session(&self.session_dir);
+                        }
+                    }
+                }
+                IDM_IMPORT_PINS => {
+                    self.set_message("Importing Notepad's pinned files…");
+                    jumplist::run_async(self.hwnd, jumplist::IMPORT, vec!["/ImportNotepadPins".into()]);
+                }
+                IDM_PIN => {
+                    if let Some(path) = self.doc().path.clone() {
+                        jumplist::run_async(self.hwnd, jumplist::PIN, vec!["/PinToJumpList".into(), path]);
+                    }
+                }
+                IDM_CLEAR_RECENT => settings::set_recent(&[]),
+                // By design: it works on any tab, not only .md, and
+                // Save As to a .txt name keeps the preview on. Print prints the text, as Notepad does.
+                IDM_PREVIEW => {
+                    if self.doc().image_kind.is_some() {
+                        self.toggle_image_view();
+                    } else if self.doc().kind == DocKind::Csv {
+                        self.toggle_table_view();
+                    } else if matches!(self.doc().kind, DocKind::Pdf | DocKind::Spreadsheet | DocKind::Zip | DocKind::Docx) {
+                        // Read-only native document viewers stay in their formatted view.
+                    } else {
+                        self.set_preview_mode(if self.is_full_preview() { PreviewMode::Off } else { PreviewMode::Full });
+                    }
+                }
+                IDM_SPLIT_PREVIEW => {
+                    if matches!(self.doc().kind, DocKind::Text | DocKind::Markdown) && self.gate().is_null() && self.image_view().is_null() {
+                        self.set_preview_mode(if self.is_split_preview() { PreviewMode::Off } else { PreviewMode::Split });
+                    }
+                }
+                IDM_FILE_ASSOC => {
+                    if assoc::show_dialog(self.hwnd) {
+                        self.refresh_default_btn();
+                    }
+                }
+                IDM_SET_DEFAULT => assoc::open_default_apps(),
+                IDM_OPEN_FOLDER => self.open_folder(),
+                IDM_QUICK_OPEN => self.quick_open(),
+                IDM_FOLDER_PANE => {
+                    self.show_pane(!self.pane_on());
+                }
+                IDM_FOLDER_PANE_KEY => self.folder_pane_key(),
+                IDM_REVEAL_FILE => self.reveal_active_file(),
+                _ if (IDM_RECENT..IDM_RECENT + settings::RECENT_MAX as u16).contains(&id) => self.open_recent((id - IDM_RECENT) as usize),
+                _ => {}
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ mouse on the chrome
+
+    fn track_leave(&mut self, nonclient: bool) {
+        let mut t = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE | if nonclient { TME_NONCLIENT } else { 0 },
+            hwndTrack: self.hwnd,
+            dwHoverTime: 0,
+        };
+        unsafe { TrackMouseEvent(&mut t) };
+    }
+
+    fn caption_action(&self, h: Hit) {
+        let cmd = match h {
+            Hit::Min => SC_MINIMIZE,
+            Hit::Max if unsafe { IsZoomed(self.hwnd) } != 0 => SC_RESTORE,
+            Hit::Max => SC_MAXIMIZE,
+            Hit::Close => SC_CLOSE,
+            _ => return,
+        };
+        unsafe { PostMessageW(self.hwnd, WM_SYSCOMMAND, cmd as usize, 0) };
+    }
+}
+
+/// 1234567 -> "1,234,567".
+pub fn group(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Calls that add_to_shell_recent sent and the worker did not finish.
+static SHELL_RECENT_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Tell the shell about an opened file (Recent items, the jump list's Recent
+/// category). The call takes about 26 ms at the first open of a run, so one
+/// worker thread makes the calls, in the order of the opens. main waits for
+/// them before the process ends (wait_shell_recent).
+fn add_to_shell_recent(path: &str) {
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc::{channel, Sender};
+    static WORKER: std::sync::OnceLock<Sender<String>> = std::sync::OnceLock::new();
+    let tx = WORKER.get_or_init(|| {
+        let (tx, rx) = channel::<String>();
+        std::thread::spawn(move || unsafe {
+            CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+            for p in rx {
+                jumplist::add_recent(&p);
+                SHELL_RECENT_PENDING.fetch_sub(1, Ordering::Release);
+            }
+        });
+        tx
+    });
+    SHELL_RECENT_PENDING.fetch_add(1, Ordering::Acquire);
+    if tx.send(path.to_string()).is_err() {
+        SHELL_RECENT_PENDING.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Before the process ends: let the worker finish its shell calls, so a file
+/// opened just before the close (or by /P, which prints and exits) still reaches
+/// the shell. Ceiling: gives up after 1 s, so a hung shell cannot hold the exit.
+pub fn wait_shell_recent() {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while SHELL_RECENT_PENDING.load(std::sync::atomic::Ordering::Acquire) > 0 && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Save without ever leaving a half-written file: write the new bytes beside the
+/// old file, flush them to disk, then swap them in. ReplaceFileW keeps the old
+/// file's attributes, ACL and creation time. Falls back to writing in place, like
+/// Notepad, when the folder won't take the temp file or the swap fails (some
+/// network shares). Ceiling: the swap turns a hard-linked file into a separate copy.
+/// The EDIT control ends its text at the first U+0000, so a file with a NUL
+/// would show only its start, and a save would cut the file there. A space
+/// keeps the rest of the text and its offsets.
+fn nul_to_space(text: &mut [u16]) {
+    for c in text.iter_mut().filter(|c| **c == 0) {
+        *c = b' ' as u16;
+    }
+}
+
+/// Last-modified time and byte length on disk, used to detect external edits.
+fn file_stamp(path: &str) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+fn write_file(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    write_file_with(path, bytes, |t| std::fs::File::create(t), |mut f, bytes| {
+        f.write_all(bytes)?;
+        f.sync_all()
+    })
+}
+
+/// Save through a staged copy and ReplaceFileW, so a failed save leaves the old file.
+/// The fallback is by cause, not by error kind:
+/// - the staged copy cannot be made (any error: a name too long, a share that
+///   refuses it) or ReplaceFileW fails: write the file in place, as before;
+/// - the copy was made but its write or sync failed (a full disk): keep the old
+///   file and return the error. The write in place would truncate the file
+///   first and then fail the same way.
+fn write_file_with<F>(
+    path: &str,
+    bytes: &[u8],
+    create: impl FnOnce(&str) -> std::io::Result<F>,
+    fill: impl FnOnce(F, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if !std::path::Path::new(path).exists() {
+        return std::fs::write(path, bytes);
+    }
+    let tmp = format!("{path}.{}.tmp", std::process::id());
+    if let Ok(f) = create(&tmp) {
+        // `fill` owns the file and closes it before the replace.
+        if let Err(e) = fill(f, bytes) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        let (target, staged) = (wide(path), wide(&tmp));
+        let null = std::ptr::null();
+        if unsafe { ReplaceFileW(target.as_ptr(), staged.as_ptr(), std::ptr::null(), REPLACEFILE_IGNORE_MERGE_ERRORS, null, null) } != 0 {
+            return Ok(());
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(path, bytes)
+}
+
+fn get_edit_text(edit: HWND) -> Vec<u16> {
+    unsafe {
+        let n = GetWindowTextLengthW(edit);
+        let mut buf = vec![0u16; n as usize + 1];
+        let got = GetWindowTextW(edit, buf.as_mut_ptr(), n + 1);
+        buf.truncate(got.max(0) as usize);
+        buf
+    }
+}
+
+/// Run `f` on the editor's own text buffer, without a copy (EM_GETHANDLE).
+fn with_edit_text<R>(edit: HWND, f: impl FnOnce(&[u16]) -> R) -> R {
+    use windows_sys::Win32::System::Memory::{LocalLock, LocalUnlock};
+    const EM_GETHANDLE: u32 = 0x00BD;
+    unsafe {
+        let h = SendMessageW(edit, EM_GETHANDLE, 0, 0) as *mut core::ffi::c_void;
+        let n = GetWindowTextLengthW(edit).max(0) as usize;
+        let p = if h.is_null() { std::ptr::null() } else { LocalLock(h) as *const u16 };
+        if p.is_null() {
+            return f(&get_edit_text(edit));
+        }
+        let r = f(std::slice::from_raw_parts(p, n));
+        LocalUnlock(h);
+        r
+    }
+}
+
+fn set_edit_text(edit: HWND, text: &[u16]) {
+    let mut t = text.to_vec();
+    t.push(0);
+    unsafe { SetWindowTextW(edit, t.as_ptr()) };
+}
+
+fn point(lparam: LPARAM) -> (i32, i32) {
+    ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32)
+}
+
+fn hit_from_ht(ht: u32) -> Hit {
+    match ht {
+        HTMINBUTTON => Hit::Min,
+        HTMAXBUTTON => Hit::Max,
+        HTCLOSE => Hit::Close,
+        _ => Hit::Nothing,
+    }
+}
+
+/// Resize border plus padding: how far a maximized window hangs off the screen.
+unsafe fn frame_thickness(hwnd: HWND) -> i32 {
+    let dpi = GetDpiForWindow(hwnd);
+    GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+}
+
+/// Drop the caption: the client area starts at the window's top edge, where
+/// chrome.rs paints the tab strip. Side and bottom borders stay standard.
+unsafe fn frame_calcsize(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let p = &mut *(lparam as *mut NCCALCSIZE_PARAMS);
+    let top = p.rgrc[0].top;
+    let r = DefWindowProcW(hwnd, WM_NCCALCSIZE, wparam, lparam);
+    p.rgrc[0].top = top + if IsZoomed(hwnd) != 0 { frame_thickness(hwnd) } else { 0 };
+    r
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_NCCALCSIZE && wparam != 0 {
+        return frame_calcsize(hwnd, wparam, lparam);
+    }
+    let Some(a) = try_app().filter(|a| a.hwnd == hwnd) else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+    match msg {
+        WM_NCHITTEST => {
+            let r = DefWindowProcW(hwnd, msg, wparam, lparam);
+            if r != HTCLIENT as isize {
+                return r;
+            }
+            let (x, y) = point(lparam);
+            let mut pt = POINT { x, y };
+            ScreenToClient(hwnd, &mut pt);
+            if IsZoomed(hwnd) == 0 && pt.y < GetSystemMetricsForDpi(SM_CYSIZEFRAME, a.dpi) {
+                return HTTOP as isize;
+            }
+            (match a.hit(pt.x, pt.y) {
+                Hit::Min => HTMINBUTTON,
+                Hit::Max => HTMAXBUTTON, // also what makes Windows 11 offer Snap Layouts
+                Hit::Close => HTCLOSE,
+                Hit::Caption => HTCAPTION,
+                _ => HTCLIENT,
+            }) as isize
+        }
+        // Caption buttons are ours: keep DefWindowProc from drawing classic ones.
+        WM_NCMOUSEMOVE => {
+            a.set_hover(hit_from_ht(wparam as u32));
+            a.track_leave(true);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_NCMOUSELEAVE => {
+            if a.chrome.hover.is_caption_button() || a.chrome.pressed.is_caption_button() {
+                a.chrome.pressed = Hit::Nothing;
+                a.set_hover(Hit::Nothing);
+                a.invalidate_chrome();
+            }
+            0
+        }
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if hit_from_ht(wparam as u32).is_caption_button() => {
+            a.chrome.pressed = hit_from_ht(wparam as u32);
+            a.invalidate_chrome();
+            0
+        }
+        WM_NCLBUTTONUP if hit_from_ht(wparam as u32).is_caption_button() => {
+            let h = hit_from_ht(wparam as u32);
+            if a.chrome.pressed == h {
+                a.caption_action(h);
+            }
+            a.chrome.pressed = Hit::Nothing;
+            a.invalidate_chrome();
+            0
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = point(lparam);
+            if let Some((off, prev_w, start_w)) = a.split_drag {
+                let min_px = a.s(PANE_MIN);
+                let max = (a.client_width() * 2 / 5).max(min_px);
+                let raw = x - off;
+                let w = if raw < min_px / 2 { 0 } else { raw.clamp(min_px, max) };
+                if w == prev_w {
+                    return 0;
+                }
+                let old_split = a.splitter_rect();
+                a.split_drag = Some((off, w, start_w));
+                if w > 0 {
+                    a.settings.folder_width = muldiv(w, 96, a.dpi as i32);
+                }
+                a.layout();
+                a.fit_scrollbars();
+                let new_split = a.splitter_rect();
+                let dirty = if old_split.right > old_split.left && new_split.right > new_split.left {
+                    RECT {
+                        left: old_split.left.min(new_split.left),
+                        top: old_split.top.min(new_split.top),
+                        right: old_split.right.max(new_split.right),
+                        bottom: old_split.bottom.max(new_split.bottom),
+                    }
+                } else if old_split.right > old_split.left {
+                    old_split
+                } else {
+                    new_split
+                };
+                if dirty.right > dirty.left {
+                    InvalidateRect(hwnd, &dirty, 0);
+                }
+                let hdr = a.pane_header_rect();
+                if hdr.right > hdr.left {
+                    InvalidateRect(hwnd, &hdr, 0);
+                }
+                UpdateWindow(hwnd);
+                return 0;
+            }
+            if let Some((off, prev_permille)) = a.md_split_drag {
+                let avail_left = a.editor_left();
+                let avail_w = a.client_width() - avail_left;
+                let split_w = a.s(SPLIT_W);
+                let min_w = a.s(MD_PANE_MIN);
+                let usable = (avail_w - split_w).max(1);
+                let sx = (x - off).clamp(avail_left + min_w, (avail_left + usable - min_w).max(avail_left + min_w));
+                let permille = muldiv(sx - avail_left, 1000, usable).clamp(200, 800);
+                if permille == prev_permille {
+                    return 0;
+                }
+                let old_split = a.md_splitter_rect();
+                a.md_split_drag = Some((off, permille));
+                a.settings.md_split_permille = permille;
+                a.layout();
+                a.fit_scrollbars();
+                let new_split = a.md_splitter_rect();
+                let dirty = RECT {
+                    left: old_split.left.min(new_split.left),
+                    top: old_split.top.min(new_split.top),
+                    right: old_split.right.max(new_split.right),
+                    bottom: old_split.bottom.max(new_split.bottom),
+                };
+                if dirty.right > dirty.left {
+                    InvalidateRect(hwnd, &dirty, 0);
+                }
+                UpdateWindow(hwnd);
+                return 0;
+            }
+            if a.drag_file.is_some() {
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let sh = if a.settings.status_bar { a.status.height() } else { 0 };
+                let over_editor = y < rc.bottom - sh && (y < a.chrome.top_height() || x >= a.editor_left());
+                SetCursor(LoadCursorW(std::ptr::null_mut(), if over_editor { IDC_HAND } else { IDC_NO }));
+                return 0;
+            }
+            let sh = a.on_splitter(x, y);
+            if sh != a.split_hover {
+                a.split_hover = sh;
+                InvalidateRect(hwnd, &a.splitter_rect(), 0);
+            }
+            let msh = a.on_md_splitter(x, y);
+            if msh != a.md_split_hover {
+                a.md_split_hover = msh;
+                InvalidateRect(hwnd, &a.md_splitter_rect(), 0);
+            }
+            let hdr = a.pane_header_rect();
+            let ph = a.chrome.pane_header_hit(&hdr, x, y);
+            if ph != a.pane_hdr_hover {
+                a.pane_hdr_hover = ph;
+                InvalidateRect(hwnd, &hdr, 0);
+            }
+            let h = a.hit(x, y);
+            a.set_hover(if matches!(h, Hit::Tab(_) | Hit::TabClose(_) | Hit::NewTab | Hit::Menu(_) | Hit::Preview | Hit::SplitPreview | Hit::LineNumbers | Hit::DefaultApp | Hit::Pane) { h } else { Hit::Nothing });
+            if !a.tracking_mouse {
+                a.tracking_mouse = true;
+                a.track_leave(false);
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            a.tracking_mouse = false;
+            a.set_hover(Hit::Nothing);
+            if a.split_hover {
+                a.split_hover = false;
+                InvalidateRect(hwnd, &a.splitter_rect(), 0);
+            }
+            if a.md_split_hover {
+                a.md_split_hover = false;
+                InvalidateRect(hwnd, &a.md_splitter_rect(), 0);
+            }
+            if a.pane_hdr_hover.is_some() {
+                a.pane_hdr_hover = None;
+                InvalidateRect(hwnd, &a.pane_header_rect(), 0);
+            }
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            let (x, y) = point(lparam);
+            if a.on_splitter(x, y) {
+                a.settings.folder_width = Settings::default().folder_width;
+                a.relayout();
+                return 0;
+            }
+            if a.on_md_splitter(x, y) {
+                a.settings.md_split_permille = Settings::default().md_split_permille;
+                a.relayout();
+                a.fit_scrollbars();
+                return 0;
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = point(lparam);
+            if a.on_splitter(x, y) {
+                let pw = a.pane_width();
+                a.split_drag = Some((x - pw, pw, a.settings.folder_width));
+                InvalidateRect(hwnd, &a.splitter_rect(), 0);
+                SetCapture(hwnd);
+                return 0;
+            }
+            if a.on_md_splitter(x, y) {
+                if let Some(sx) = a.md_split_x() {
+                    a.md_split_drag = Some((x - sx, a.settings.md_split_permille));
+                    InvalidateRect(hwnd, &a.md_splitter_rect(), 0);
+                    SetCapture(hwnd);
+                    return 0;
+                }
+            }
+            let hdr = a.pane_header_rect();
+            if let Some(btn) = a.chrome.pane_header_hit(&hdr, x, y) {
+                a.pane_hdr_pressed = Some(btn);
+                InvalidateRect(hwnd, &hdr, 0);
+                SetCapture(hwnd);
+                return 0;
+            }
+            match a.hit(x, y) {
+                Hit::Tab(i) => a.switch_to(i),
+                h @ (Hit::TabClose(_) | Hit::NewTab | Hit::Preview | Hit::SplitPreview | Hit::LineNumbers | Hit::DefaultApp | Hit::Pane) => {
+                    a.chrome.pressed = h;
+                    a.invalidate_chrome();
+                    SetCapture(hwnd);
+                }
+                Hit::Menu(i) => a.track_menu(i, false),
+                _ => {}
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = point(lparam);
+            if let Some((_, cur_w, start_w)) = a.split_drag.take() {
+                ReleaseCapture();
+                if cur_w == 0 {
+                    a.settings.folder_width = start_w;
+                    a.show_pane(false);
+                } else {
+                    a.settings.folder_width = muldiv(cur_w, 96, a.dpi as i32);
+                    InvalidateRect(hwnd, &a.splitter_rect(), 0);
+                }
+                return 0;
+            }
+            if a.md_split_drag.take().is_some() {
+                ReleaseCapture();
+                InvalidateRect(hwnd, &a.md_splitter_rect(), 0);
+                return 0;
+            }
+            if a.drag_file.is_some() {
+                a.end_file_drag(x, y);
+                return 0;
+            }
+            if let Some(pressed) = a.pane_hdr_pressed.take() {
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+                let hdr = a.pane_header_rect();
+                InvalidateRect(hwnd, &hdr, 0);
+                if a.chrome.pane_header_hit(&hdr, x, y) == Some(pressed) {
+                    match pressed {
+                        chrome::PaneHeaderBtn::NewFile => {
+                            if let Some(dir) = a.pane_create_dir() {
+                                a.create_new_in(&dir, false);
+                            }
+                        }
+                        chrome::PaneHeaderBtn::NewFolder => {
+                            if let Some(dir) = a.pane_create_dir() {
+                                a.create_new_in(&dir, true);
+                            }
+                        }
+                        chrome::PaneHeaderBtn::CollapseAll => a.explorer.collapse_all(),
+                        chrome::PaneHeaderBtn::More => {
+                            let r = a.chrome.pane_header_buttons(&hdr)[3].1;
+                            let mut pt = POINT { x: r.left, y: r.bottom };
+                            ClientToScreen(hwnd, &mut pt);
+                            let c = a.explorer.root_menu(pt.x, pt.y, a.settings.show_hidden);
+                            if c != 0 {
+                                a.tree_command(c);
+                            }
+                        }
+                    }
+                }
+                return 0;
+            }
+            if GetCapture() == hwnd {
+                ReleaseCapture();
+            }
+            let pressed = std::mem::replace(&mut a.chrome.pressed, Hit::Nothing);
+            if a.hit(x, y) == pressed {
+                match pressed {
+                    Hit::TabClose(i) => {
+                        a.close_tab(i);
+                    }
+                    Hit::NewTab => a.new_tab(),
+                    Hit::Preview => a.command(IDM_PREVIEW),
+                    Hit::SplitPreview => a.command(IDM_SPLIT_PREVIEW),
+                    Hit::LineNumbers => a.command(IDM_LINE_NUMBERS),
+                        Hit::DefaultApp => a.command(IDM_SET_DEFAULT),
+                    Hit::Pane => a.command(IDM_FOLDER_PANE),
+                    _ => {}
+                }
+            }
+            a.invalidate_chrome();
+            0
+        }
+        WM_MBUTTONUP => {
+            let (x, y) = point(lparam);
+            if let Hit::Tab(i) | Hit::TabClose(i) = a.hit(x, y) {
+                a.close_tab(i);
+            }
+            0
+        }
+        WM_SYSCOMMAND if (wparam & 0xFFF0) as u32 == SC_KEYMENU => {
+            // Alt+letter / F10 with no real menu bar: open ours. Alt+Space stays the system menu.
+            match char::from_u32(lparam as u32).map(|c| c.to_ascii_lowercase()) {
+                Some(' ') => DefWindowProcW(hwnd, msg, wparam, lparam),
+                Some('f') | Some('\0') => {
+                    a.track_menu(0, true);
+                    0
+                }
+                Some('e') => {
+                    a.track_menu(1, true);
+                    0
+                }
+                Some('v') => {
+                    a.track_menu(2, true);
+                    0
+                }
+                _ => 0,
+            }
+        }
+        WM_MENUSELECT => {
+            let flags = (wparam >> 16) as u32 & 0xFFFF;
+            let top = a.menus[nav().current];
+            update_nav(|n| {
+                n.on_popup_item = flags & MF_POPUP != 0;
+                n.in_submenu = lparam as HMENU != top;
+            });
+            0
+        }
+        WM_CAPTURECHANGED if lparam as HWND != hwnd => {
+            if let Some((_, cur_w, start_w)) = a.split_drag.take() {
+                if cur_w == 0 {
+                    a.settings.folder_width = start_w;
+                }
+                a.relayout();
+            }
+            if a.md_split_drag.take().is_some() {
+                a.relayout();
+            }
+            if a.pane_hdr_pressed.take().is_some() {
+                InvalidateRect(hwnd, &a.pane_header_rect(), 0);
+            }
+            a.drag_file = None;
+            0
+        }
+        WM_SETCURSOR if wparam as HWND == hwnd && (lparam & 0xFFFF) as u32 == HTCLIENT => {
+            let mut pt: POINT = std::mem::zeroed();
+            GetCursorPos(&mut pt);
+            ScreenToClient(hwnd, &mut pt);
+            if a.on_splitter(pt.x, pt.y) || a.on_md_splitter(pt.x, pt.y) {
+                SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEWE));
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CONTEXTMENU if wparam as HWND == a.explorer.hwnd => {
+            let c = a.explorer.context_menu(lparam, a.settings.show_hidden);
+            if c != 0 {
+                a.tree_command(c);
+            }
+            0
+        }
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            a.paint_splitter(hdc);
+            a.paint_md_splitter(hdc);
+            a.paint_pane_header(hdc);
+            if ps.rcPaint.top < a.chrome.top_height() {
+                a.paint_chrome(hdc);
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_TIMER if wparam == TAIL_TIMER => {
+            a.poll_tail();
+            0
+        }
+        WM_CHECK_EXTERNAL => {
+            a.check_external_change();
+            0
+        }
+        WM_TIMER if wparam == PREVIEW_TIMER => {
+            KillTimer(hwnd, PREVIEW_TIMER);
+            let p = a.preview();
+            if !p.is_null() && preview::width_changed(p) {
+                a.render_preview(a.cur);
+                if a.is_split_preview() {
+                    a.sync_preview_scroll();
+                }
+            }
+            0
+        }
+        WM_TIMER if wparam == LIVE_PREVIEW_TIMER => {
+            KillTimer(hwnd, LIVE_PREVIEW_TIMER);
+            if a.is_split_preview() {
+                a.render_preview(a.cur);
+                a.sync_preview_scroll();
+            }
+            0
+        }
+        WM_TIMER if wparam == SESSION_TIMER => {
+            KillTimer(hwnd, SESSION_TIMER);
+            a.save_session_now();
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_CTLCOLOREDIT => theme::edit_color(wparam as HDC).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam)),
+        WM_SIZE => {
+            a.chrome.hover = Hit::Nothing;
+            a.layout();
+            a.fit_scrollbars();
+            a.invalidate_chrome();
+            0
+        }
+        WM_ACTIVATE => {
+            a.window_active = (wparam & 0xFFFF) != WA_INACTIVE as usize;
+            a.invalidate_chrome();
+            if a.window_active {
+                SetFocus(if a.tree_had_focus && a.pane_shown() { a.explorer.hwnd } else { a.view() });
+            } else {
+                a.tree_had_focus = a.focus_in_tree();
+            }
+            0
+        }
+        WM_ACTIVATEAPP => {
+            if wparam != 0 && IsWindowVisible(hwnd) != 0 {
+                a.refresh_default_btn();
+                if !a.prompting_reload {
+                    PostMessageW(hwnd, WM_CHECK_EXTERNAL, 0, 0);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SETFOCUS => {
+            SetFocus(a.view());
+            0
+        }
+        WM_COMMAND => {
+            let id = (wparam & 0xFFFF) as u16;
+            let code = (wparam >> 16) as u32;
+            let from = lparam as HWND;
+            // Null = a menu or accelerator command (a tab with no preview has a null one too).
+            if !from.is_null() && a.docs.iter().any(|d| d.edit == from || d.preview == from) {
+                if lparam as HWND == a.edit() {
+                    if code == EN_CHANGE {
+                        EDITED.with(|f| f.set(true));
+                        a.doc_mut().rev = a.doc().rev.wrapping_add(1);
+                        if !SUPPRESS.with(|f| f.get()) {
+                            a.capture(Route::Record);
+                        }
+                        a.update_title();
+                        a.update_status();
+                        a.update_brackets();
+                        a.schedule_session_save();
+                        if a.is_split_preview() {
+                            SetTimer(hwnd, LIVE_PREVIEW_TIMER, 180, None);
+                        }
+                    }
+                    if matches!(code, EN_CHANGE | EN_HSCROLL | EN_VSCROLL) {
+                        a.fit_scrollbars();
+                        a.sync_gutter();
+                    }
+                    if code == EN_VSCROLL && a.is_split_preview() {
+                        a.sync_preview_scroll();
+                    }
+                }
+                return 0;
+            }
+            // A control's notification (the folder pane's rename box sends EN_CHANGE
+            // with id 1), not a command: id 1 would be New tab.
+            if !from.is_null() {
+                return 0;
+            }
+            a.command(id);
+            0
+        }
+        WM_NOTIFY => {
+            let hdr = &*(lparam as *const NMHDR);
+            if !hdr.hwndFrom.is_null() && hdr.hwndFrom == a.explorer.hwnd {
+                let (r, act) = a.explorer.notify(lparam);
+                if let Some(act) = act {
+                    let p = Box::into_raw(Box::new(act));
+                    if PostMessageW(hwnd, WM_FOLDER_ACTION, 0, p as isize) == 0 {
+                        drop(Box::from_raw(p));
+                    }
+                }
+                return r;
+            }
+            if let Some(url) = preview::clicked_link(lparam) {
+                PostMessageW(hwnd, WM_OPEN_LINK, 0, Box::into_raw(Box::new(url)) as isize);
+            }
+            0
+        }
+        WM_FOLDER_ACTION => {
+            let act = *Box::from_raw(lparam as *mut explorer::Action);
+            a.folder_action(act);
+            0
+        }
+        explorer::WM_FOLDER_LISTED => {
+            a.explorer.listed(*Box::from_raw(lparam as *mut explorer::Listing));
+            0
+        }
+        explorer::WM_FOLDER_CHANGED => {
+            a.explorer.changed(*Box::from_raw(lparam as *mut explorer::Changes));
+            0
+        }
+        WM_OPEN_LINK => {
+            let url = *Box::from_raw(lparam as *mut String);
+            a.open_link(&url);
+            0
+        }
+        WM_INITMENUPOPUP => {
+            a.init_menu(wparam as HMENU);
+            0
+        }
+        update::WM_UPDATE_RESULT => {
+            let outcome = *Box::from_raw(lparam as *mut update::Outcome);
+            a.update_result(outcome, wparam != 0);
+            0
+        }
+        jumplist::WM_JUMPLIST_RESULT => {
+            a.jumplist_result(wparam, jumplist::Tally::from_code(lparam as u32));
+            0
+        }
+        gate::WM_GATE_OPEN => {
+            a.open_gated(wparam as HWND);
+            0
+        }
+        gate::WM_GATE_CLOSE => {
+            a.close_gated(wparam as HWND);
+            0
+        }
+        gate::WM_GATE_HEX => {
+            a.open_gated_hex(wparam as HWND);
+            0
+        }
+        image_view::WM_IMAGE_STATUS | table_view::WM_TABLE_STATUS | pdf_view::WM_PDF_STATUS => {
+            a.update_status();
+            0
+        }
+        WM_DROPFILES => {
+            let drop = wparam as HDROP;
+            let count = DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0);
+            let mut paths = Vec::new();
+            for i in 0..count {
+                let mut buf = vec![0u16; DragQueryFileW(drop, i, std::ptr::null_mut(), 0) as usize + 1];
+                let n = DragQueryFileW(drop, i, buf.as_mut_ptr(), buf.len() as u32) as usize;
+                if n > 0 {
+                    paths.push(String::from_utf16_lossy(&buf[..n]));
+                }
+            }
+            DragFinish(drop);
+            for p in paths {
+                if std::path::Path::new(&p).is_dir() {
+                    a.set_folder(Some(p.into()));
+                } else {
+                    a.open_path(&p, None);
+                }
+            }
+            0
+        }
+        WM_DPICHANGED => {
+            a.dpi = ((wparam >> 16) & 0xFFFF) as u32;
+            let r = &*(lparam as *const RECT);
+            SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            a.chrome.set_dpi(a.dpi);
+            a.status.set_dpi(a.dpi);
+            a.explorer.set_dpi(a.dpi);
+            for d in &a.docs {
+                if !d.table_view.is_null() {
+                    table_view::set_dpi(d.table_view, a.dpi);
+                }
+                if !d.pdf_view.is_null() {
+                    pdf_view::set_dpi(d.pdf_view, a.dpi);
+                }
+            }
+            a.make_font();
+            if a.update_available {
+                a.sync_update_menu_dot();
+            }
+            a.layout();
+            a.invalidate_chrome();
+            0
+        }
+        WM_CLOSE => {
+            if a.hot_exit_active() {
+                a.save_session_now();
+                a.quit();
+            } else if a.confirm_close_all() {
+                a.quit();
+            }
+            0
+        }
+        WM_QUERYENDSESSION => {
+            if a.hot_exit_active() {
+                a.save_session_now();
+                1
+            } else {
+                a.confirm_close_all() as isize
+            }
+        }
+        WM_ENDSESSION => {
+            if wparam != 0 {
+                if a.hot_exit_active() {
+                    a.save_session_now();
+                }
+                a.save_placement();
+                a.settings.save();
+            }
+            0
+        }
+        WM_DESTROY => {
+            if !a.update_dot_bmp.is_null() {
+                DeleteObject(a.update_dot_bmp);
+                a.update_dot_bmp = std::ptr::null_mut();
+            }
+            if !a.hook.is_null() {
+                UnhookWinEvent(a.hook);
+            }
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// While a menu-bar popup is open: Left/Right and hovering another menu-bar
+/// button switch popups (the modal menu loop would otherwise swallow both).
+unsafe extern "system" fn menu_filter(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == MSGF_MENU as i32 {
+        if let Some(a) = try_app() {
+            let msg = &*(lparam as *const MSG);
+            let state = nav();
+            let target = match msg.message {
+                WM_KEYDOWN => nav_key_target(&state, msg.wParam as u16).map(|j| (j, true)),
+                WM_MOUSEMOVE => {
+                    let mut pt = msg.pt;
+                    ScreenToClient(a.hwnd, &mut pt);
+                    match a.hit(pt.x, pt.y) {
+                        Hit::Menu(j) if j != state.next.unwrap_or(state.current) => Some((j, false)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some((next, keyboard)) = target {
+                update_nav(|v| {
+                    v.next = Some(next);
+                    v.from_keyboard = keyboard;
+                });
+                EndMenu();
+                return 1;
+            }
+        }
+    }
+    CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+}
+
+/// The menu-bar popup that Left/Right moves to, or None to leave the key to the menu.
+/// After EndMenu the closing menu loop can still see the next queued key (two
+/// quick presses): step from the popup that opens next, not the one that closes,
+/// or the second press is lost. The submenu flags belong to the closing popup.
+fn nav_key_target(state: &MenuNav, vk: u16) -> Option<usize> {
+    let n = MENU_COUNT;
+    let at = state.next.unwrap_or(state.current);
+    let switching = state.next.is_some();
+    match vk {
+        VK_LEFT if switching || !state.in_submenu => Some((at + n - 1) % n),
+        VK_RIGHT if switching || !state.on_popup_item => Some((at + 1) % n),
+        _ => None,
+    }
+}
+
+/// The edit control has no caret-moved notification; Notepad watches the
+/// caret's accessibility location events instead.
+unsafe extern "system" fn caret_event(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_object: i32, _: i32, _: u32, _: u32) {
+    if id_object == OBJID_CARET {
+        if let Some(a) = try_app() {
+            if hwnd == a.edit() {
+                a.update_status();
+                let caret = SendMessageW(hwnd, EM_GETCARETINDEX, 0, 0) as usize;
+                a.doc_mut().hist.caret_moved(caret);
+                a.update_brackets();
+                a.fit_scrollbars(); // typing past the edge scrolls sideways
+            }
+        }
+    }
+}
+
+const PRF_CLIENT_: u32 = 0x4;
+const PRF_ERASEBKGND_: u32 = 0x8;
+const MK_LBUTTON_: usize = 0x1;
+const WM_IME_STARTCOMPOSITION_: u32 = 0x010D;
+const WM_IME_ENDCOMPOSITION_: u32 = 0x010E;
+const WM_IME_CHAR_: u32 = 0x0286;
+
+/// The font height at zoom num/den, rounded as the Edit control rounds it.
+fn scaled_height(h: i32, num: i32, den: i32) -> i32 {
+    (h as f64 * num as f64 / den as f64).round() as i32
+}
+
+/// The character at (x, y) in the visual line that starts at `ls`. EM_CHARFROMPOS
+/// gives only the low 16 bits of the index; near `ls` that is exact for a line
+/// of fewer than 65,536 characters.
+unsafe fn char_at(e: HWND, x: i32, y: i32, ls: usize) -> usize {
+    let r = SendMessageW(e, EM_CHARFROMPOS, 0, (((y as u32) & 0xFFFF) << 16 | ((x as u32) & 0xFFFF)) as isize) as usize;
+    ls + ((r & 0xFFFF).wrapping_sub(ls & 0xFFFF) & 0xFFFF)
+}
+
+/// Messages after which the Edit control draws by itself at once, outside
+/// WM_PAINT: a change of the text or of the selection.
+fn draws_at_once(hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
+    match msg {
+        WM_CHAR | WM_KEYDOWN | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_TIMER | WM_PASTE | WM_CUT | WM_CLEAR | EM_REPLACESEL | EM_SETSEL | WM_SETTEXT | WM_IME_CHAR_ => true,
+        // While the control holds the capture (a drag), a move extends the
+        // selection also without MK_LBUTTON: the system's own moves carry none.
+        WM_MOUSEMOVE => wparam & MK_LBUTTON_ != 0 || unsafe { GetCapture() } == hwnd,
+        _ => false,
+    }
+}
+
+/// What tells that the view moved: first visible line, x of its start, line
+/// count; then the text length and the selection.
+type ViewState = ((isize, i32, isize), usize, (u32, u32));
+
+unsafe fn view_state(e: HWND) -> ViewState {
+    let first = SendMessageW(e, EM_GETFIRSTVISIBLELINE, 0, 0);
+    let li = SendMessageW(e, EM_LINEINDEX, first as usize, 0) as i32;
+    let x = if li >= 0 { SendMessageW(e, EM_POSFROMCHAR, li as usize, 0) as i32 & 0xFFFF } else { 0 };
+    let (mut s, mut end) = (0u32, 0u32);
+    SendMessageW(e, EM_GETSEL, &mut s as *mut u32 as usize, &mut end as *mut u32 as isize);
+    ((first, x, SendMessageW(e, EM_GETLINECOUNT, 0, 0)), GetWindowTextLengthW(e).max(0) as usize, (s, end))
+}
+
+/// A message to a colored editor that would make the control draw the text
+/// plain at once. It runs with redraw off, so the control draws nothing; then
+/// only what it changed is invalidated and painted colored (`paint_colored`).
+/// With redraw off the control does not scroll to the caret, so a key, a
+/// typed character or a drag that moved the caret scrolls to it after.
+unsafe fn quiet(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let before = view_state(hwnd);
+    QUIET.with(|q| q.set(q.get() + 1));
+    // With redraw off the window counts as hidden: a caret that moves leaves
+    // its old image on the screen. The caret stays hidden for the message.
+    HideCaret(hwnd);
+    let mut caret_was = POINT { x: 0, y: 0 };
+    GetCaretPos(&mut caret_was);
+    // Redraw on invalidates the whole editor: each keystroke would repaint the
+    // full view. Keep only the region that was pending before the message.
+    // (With redraw off the window counts as hidden and reports no region.)
+    let pending = CreateRectRgn(0, 0, 0, 0);
+    let kind = GetUpdateRgn(hwnd, pending, 0);
+    SendMessageW(hwnd, WM_SETREDRAW, 0, 0);
+    EDITED.with(|f| f.set(false));
+    let r = edit_messages(hwnd, msg, wparam, lparam);
+    let edited = EDITED.with(|f| f.get());
+    SendMessageW(hwnd, WM_SETREDRAW, 1, 0);
+    RedrawWindow(hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_VALIDATE | RDW_NOINTERNALPAINT | RDW_NOFRAME | RDW_NOERASE);
+    let was_pending = kind != NULLREGION && kind != RGN_ERROR;
+    if was_pending {
+        InvalidateRgn(hwnd, pending, 0);
+    }
+    DeleteObject(pending as _);
+    QUIET.with(|q| q.set(q.get() - 1));
+    // Undo, load and the commands that hold SUPPRESS end with their own scroll.
+    let programmatic = SUPPRESS.with(|f| f.get()) || matches!(msg, EM_REPLACESEL | EM_SETSEL | WM_SETTEXT);
+    let mid = view_state(hwnd);
+    let mut full = !scroll_bits(hwnd, &before, &mid);
+    let changed = mid.1 != before.1 || mid.2 != before.2;
+    let mut after = mid;
+    if changed && !programmatic && matches!(msg, WM_CHAR | WM_KEYDOWN | WM_PASTE | WM_CUT | WM_CLEAR | WM_IME_CHAR_ | WM_MOUSEMOVE | WM_TIMER) {
+        // Redraw is on: the control moves the screen bits itself.
+        SendMessageW(hwnd, EM_SCROLLCARET, 0, 0);
+        after = view_state(hwnd);
+        // A region that was pending moved with the bits.
+        full |= was_pending && after.0 != mid.0;
+    }
+    if full {
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+    } else {
+        invalidate_changes(hwnd, &before, &after, edited || after.1 != before.1);
+    }
+    // With redraw off the control does not move its caret: it moves it at its
+    // next paint. A caret move that paints nothing puts the caret here.
+    if after.2 != before.2 && !place_caret(hwnd, caret_was) {
+        // The caret's line and the next: at a wrap point the caret can end
+        // either line, and the control's paint knows which.
+        let line = SendMessageW(hwnd, EM_LINEFROMCHAR, SendMessageW(hwnd, EM_GETCARETINDEX, 0, 0) as usize, 0);
+        let (lh, top) = try_app().map_or((16, 0), |a| a.paint_line);
+        let y = top + (line - after.0 .0) as i32 * lh;
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut rc);
+        InvalidateRect(hwnd, &RECT { left: 0, top: (y - lh).max(0), right: rc.right, bottom: (y + 2 * lh).min(rc.bottom) }, 0);
+        // The old caret place too: a new place off the screen paints nothing,
+        // and only a paint makes the control move (or hide) its caret.
+        InvalidateRect(hwnd, &RECT { left: caret_was.x - 2, top: caret_was.y, right: caret_was.x + 4, bottom: caret_was.y + lh }, 0);
+    }
+    // The outline invalidations of EN_CHANGE ran with redraw off and were lost:
+    // the old and new outlines can lie outside the band (a far partner).
+    if changed {
+        if let Some(a) = try_app() {
+            a.update_brackets();
+            a.sync_gutter();
+        }
+    }
+    ShowCaret(hwnd);
+    if !programmatic {
+        UpdateWindow(hwnd);
+    }
+    r
+}
+
+/// Put the caret at the caret index, where the control puts it when it
+/// paints. A caret that the control moved itself (EM_SCROLLCARET does) stays.
+/// False when the place is not known: the end of the text (no position), or
+/// a wrap point, where the same index ends one visual line and starts the next.
+unsafe fn place_caret(hwnd: HWND, was: POINT) -> bool {
+    let mut now = POINT { x: 0, y: 0 };
+    if GetCaretPos(&mut now) == 0 || (now.x, now.y) != (was.x, was.y) {
+        return true;
+    }
+    let i = SendMessageW(hwnd, EM_GETCARETINDEX, 0, 0) as usize;
+    let r = SendMessageW(hwnd, EM_POSFROMCHAR, i, 0);
+    if r as i32 == -1 {
+        return false;
+    }
+    let line_start = SendMessageW(hwnd, EM_LINEINDEX, SendMessageW(hwnd, EM_LINEFROMCHAR, i, 0) as usize, 0) as usize;
+    if i > 0 && i == line_start && with_edit_text(hwnd, |t| t.get(i - 1).is_some_and(|&c| c != 10 && c != 13)) {
+        return false;
+    }
+    let (mut x, mut y) = ((r & 0xFFFF) as u16 as i16 as i32, ((r >> 16) & 0xFFFF) as u16 as i16 as i32);
+    // A caret line outside the view: the control's paint parks the caret off
+    // the screen, and a caret below the view would show under the last line.
+    let mut view: RECT = std::mem::zeroed();
+    SendMessageW(hwnd, EM_GETRECT, 0, &mut view as *mut RECT as isize);
+    let lh = try_app().map_or(16, |a| a.paint_line.0);
+    if y >= view.bottom || y + lh <= view.top {
+        (x, y) = (-20000, -20000);
+    }
+    if (now.x, now.y) != (x, y) {
+        SetCaretPos(x, y);
+    }
+    true
+}
+
+/// The control scrolled with redraw off, so the screen still shows the old
+/// view: move the screen bits as the control would have. False when the view
+/// must repaint (a horizontal scroll, or a jump of a screen or more).
+unsafe fn scroll_bits(hwnd: HWND, before: &ViewState, now: &ViewState) -> bool {
+    if now.0 .1 != before.0 .1 {
+        return false;
+    }
+    if now.0 .0 == before.0 .0 {
+        return true;
+    }
+    let mut view: RECT = std::mem::zeroed();
+    SendMessageW(hwnd, EM_GETRECT, 0, &mut view as *mut RECT as isize);
+    let lh = try_app().map_or(16, |a| a.paint_line.0);
+    let dy = (before.0 .0 - now.0 .0) as i32 * lh;
+    if dy.abs() >= view.bottom - view.top {
+        return false;
+    }
+    ScrollWindowEx(hwnd, 0, dy, &view, &view, std::ptr::null_mut(), std::ptr::null_mut(), SW_INVALIDATE);
+    true
+}
+
+/// After a message ran with redraw off (`quiet`), and after any scroll:
+/// invalidate the lines that it changed. An edit repaints its lines: with
+/// word wrap on, to the end of its paragraph (a word can move down in it),
+/// and to the bottom when the line count changed. A selection change
+/// repaints the lines where it grew or shrank. A caret move with no selection
+/// changes no text pixels: only the bracket outline (`update_brackets`).
+unsafe fn invalidate_changes(hwnd: HWND, before: &ViewState, after: &ViewState, edited: bool) {
+    let mut rc: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let (lh, top) = try_app().map_or((16, 0), |a| a.paint_line);
+    let first = after.0 .0;
+    let line = |c: u32| SendMessageW(hwnd, EM_LINEFROMCHAR, c as usize, 0);
+    let y_of = |l: isize| top + (l - first) as i32 * lh;
+    let band = |y0: i32, y1: i32| {
+        let r = RECT { left: 0, top: y0.max(0), right: rc.right, bottom: y1.min(rc.bottom) };
+        if r.bottom > r.top {
+            InvalidateRect(hwnd, &r, 0);
+        }
+    };
+    let (b, a) = (before.2, after.2);
+    if edited {
+        let ls = [line(b.0), line(b.1), line(a.0), line(a.1)];
+        let (lo, hi) = (*ls.iter().min().unwrap_or(&0), *ls.iter().max().unwrap_or(&0));
+        let wrap = try_app().is_some_and(|a| a.settings.wrap);
+        let y1 = if after.0 .2 != before.0 .2 {
+            rc.bottom
+        } else if wrap {
+            // The paragraph ends at the next line break after the edit.
+            let end = with_edit_text(hwnd, |t| {
+                let from = (a.1.max(b.1) as usize).min(t.len());
+                t[from..].iter().position(|&c| c == 13 || c == 10).map_or(t.len(), |k| from + k)
+            });
+            y_of(line(end as u32).max(hi)) + 2 * lh
+        } else {
+            y_of(hi) + 2 * lh
+        };
+        // One line above: a shorter word can move up to the line before.
+        band(y_of(lo) - lh, y1);
+    } else if a != b && !(a.0 == a.1 && b.0 == b.1) {
+        // The ranges where the old and the new selection differ.
+        for (x, y) in [(a.0.min(b.0), a.0.max(b.0)), (a.1.min(b.1), a.1.max(b.1))] {
+            if x != y {
+                band(y_of(line(x)), y_of(line(y)) + lh);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn edit_subclass(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
+    if let Some(a) = try_app() {
+        if msg == WM_IME_ENDCOMPOSITION_ && a.composing == hwnd {
+            a.composing = std::ptr::null_mut();
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        if hwnd == a.edit() {
+            if msg == WM_IME_STARTCOMPOSITION_ {
+                a.composing = hwnd;
+            }
+            // The colored paint fills its own background in the memory bitmap.
+            // An erase on the screen would show the bare background until the
+            // BitBlt, 1 to 7 ms later: a flash at a high refresh rate.
+            if msg == WM_ERASEBKGND && WindowFromDC(wparam as HDC) == hwnd && a.colors_on() {
+                return 1;
+            }
+            // Only these messages ask whether the tab gets colors: the paint and
+            // the typing path send many queries to the control.
+            if (matches!(msg, WM_PAINT | WM_PRINTCLIENT) || (draws_at_once(hwnd, msg, wparam) && QUIET.with(|q| q.get()) == 0)) && a.colors_on() {
+                if msg == WM_PAINT {
+                    return a.paint_colored(hwnd);
+                }
+                // A paint into another DC (PrintWindow, WM_PRINT) gets the colors too.
+                if msg == WM_PRINTCLIENT && wparam != 0 {
+                    let r = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    let mut rc: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut rc);
+                    a.paint_colors(hwnd, wparam as HDC, &rc);
+                    a.paint_brackets(hwnd, wparam as HDC);
+                    return r;
+                }
+                if QUIET.with(|q| q.get()) == 0 && draws_at_once(hwnd, msg, wparam) && IsWindowVisible(hwnd) != 0 {
+                    return quiet(hwnd, msg, wparam, lparam);
+                }
+            }
+        }
+    }
+    edit_messages(hwnd, msg, wparam, lparam)
+}
+
+/// The editor's own message handling, with or without colors.
+unsafe fn edit_messages(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    const EM_CANUNDO_: u32 = 0x00C6;
+    const EM_UNDO_: u32 = 0x00C7;
+    if let Some(a) = try_app() {
+        if hwnd == a.edit() && a.preview().is_null() {
+            match msg {
+                // The control's context menu: our undo, not its own.
+                WM_UNDO | EM_UNDO_ => {
+                    PostMessageW(GetParent(hwnd), WM_COMMAND, IDM_UNDO as usize, 0);
+                    return 1;
+                }
+                EM_CANUNDO_ => return a.doc().hist.can_undo() as LRESULT,
+                // Plain Delete as a step right and a Backspace: with word wrap on,
+                // the control's Delete wraps to the end of the text (85 ms on 500 KB).
+                WM_KEYDOWN if wparam == VK_DELETE as usize && GetKeyState(VK_SHIFT as i32) >= 0 && GetKeyState(VK_CONTROL as i32) >= 0 && a.fast_delete() => return 0,
+                WM_CHAR if wparam == 9 && !SUPPRESS.with(|f| f.get()) && a.tab_key(GetKeyState(VK_SHIFT as i32) < 0) => return 0,
+                WM_CHAR if wparam >= 32 && !(0xD800..0xE000).contains(&wparam) => {
+                    let (s, e) = a.sel();
+                    TYPED.with(|t| t.set(Some((s, e, GetWindowTextLengthW(hwnd).max(0) as usize, wparam as u16))));
+                    let r = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    TYPED.with(|t| t.set(None));
+                    return r;
+                }
+                _ => {}
+            }
+        }
+    }
+    let r = DefSubclassProc(hwnd, msg, wparam, lparam);
+    if msg == WM_PAINT {
+        if let Some(a) = try_app() {
+            if hwnd == a.edit() {
+                a.colored_painted = false;
+            }
+            a.paint_brackets(hwnd, std::ptr::null_mut());
+        }
+    }
+    if msg == WM_MOUSEWHEEL {
+        if let Some(a) = try_app() {
+            if (wparam & 0x0008) != 0 {
+                // MK_CONTROL: the control just zoomed itself.
+                a.sync_zoom_from(hwnd);
+            } else if hwnd == a.edit() {
+                a.sync_gutter();
+                a.sync_preview_scroll();
+            }
+        }
+    }
+    if msg == WM_VSCROLL {
+        if let Some(a) = try_app() {
+            if hwnd == a.edit() {
+                a.sync_gutter();
+                a.sync_preview_scroll();
+            }
+        }
+    }
+    r
+}
+
+/// The preview: Esc goes back to the editor, and Ctrl+wheel zooms the tab.
+unsafe extern "system" fn preview_subclass(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
+    if msg == WM_KEYDOWN && wparam as u16 == VK_ESCAPE {
+        if let Some(a) = try_app() {
+            if a.is_split_preview() {
+                SetFocus(a.edit());
+                return 0;
+            }
+        }
+        PostMessageW(GetParent(hwnd), WM_COMMAND, IDM_PREVIEW as usize, 0);
+        return 0;
+    }
+    edit_subclass(hwnd, msg, wparam, lparam, 0, 0)
+}
+
+unsafe extern "system" fn font_hook(dlg: HWND, msg: u32, wparam: WPARAM, _: LPARAM) -> usize {
+    if msg == WM_INITDIALOG {
+        theme::apply_dialog(dlg);
+        return 1;
+    }
+    theme::dialog_color_msg(msg, wparam).map_or(0, |b| b as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{nav_key_target, MenuNav, MENU_COUNT};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
+
+    #[test]
+    fn a_second_quick_left_steps_from_the_popup_that_opens_next() {
+        // View (2) is open; the first Left asked for Edit (1). The second Left
+        // reaches the closing loop and must ask for File (0), not Edit again.
+        let state = MenuNav { current: 2, next: Some(1), from_keyboard: true, ..Default::default() };
+        assert_eq!(nav_key_target(&state, VK_LEFT), Some(0));
+        let state = MenuNav { current: 0, next: Some(1), on_popup_item: true, ..Default::default() };
+        assert_eq!(nav_key_target(&state, VK_RIGHT), Some(2));
+    }
+
+    #[test]
+    fn left_and_right_wrap_and_respect_submenus() {
+        let first = MenuNav::default();
+        assert_eq!(nav_key_target(&first, VK_LEFT), Some(MENU_COUNT - 1));
+        assert_eq!(nav_key_target(&MenuNav { current: MENU_COUNT - 1, ..Default::default() }, VK_RIGHT), Some(0));
+        assert_eq!(nav_key_target(&MenuNav { in_submenu: true, ..Default::default() }, VK_LEFT), None);
+        assert_eq!(nav_key_target(&MenuNav { on_popup_item: true, ..Default::default() }, VK_RIGHT), None);
+    }
+
+    #[test]
+    fn group_inserts_thousands_separators() {
+        assert_eq!(super::group(0), "0");
+        assert_eq!(super::group(999), "999");
+        assert_eq!(super::group(1000), "1,000");
+        assert_eq!(super::group(1234567), "1,234,567");
+    }
+
+    fn scratch(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("renotepad-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(name).to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn save_replaces_an_existing_file_and_leaves_no_temp() {
+        let path = scratch("replace.txt");
+        std::fs::write(&path, b"old content that is longer").unwrap();
+        super::write_file(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert!(!std::path::Path::new(&format!("{path}.{}.tmp", std::process::id())).exists());
+    }
+
+    #[test]
+    fn save_keeps_the_hidden_attribute() {
+        use std::os::windows::fs::MetadataExt;
+        const HIDDEN: u32 = 0x2;
+        let path = scratch("hidden.txt");
+        std::fs::write(&path, b"old").unwrap();
+        let mut perms_cmd = std::process::Command::new("attrib");
+        assert!(perms_cmd.args(["+h", &path]).status().unwrap().success());
+        super::write_file(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_ne!(std::fs::metadata(&path).unwrap().file_attributes() & HIDDEN, 0);
+    }
+
+    #[test]
+    fn a_failed_staged_write_leaves_the_old_file() {
+        let path = scratch("diskfull.txt");
+        std::fs::write(&path, b"precious").unwrap();
+        let full = std::io::Error::new(std::io::ErrorKind::StorageFull, "disk full");
+        // The copy was made, then its write failed.
+        let r = super::write_file_with(&path, b"new", |t| std::fs::File::create(t), |_, _| Err(full));
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"precious");
+        assert!(!std::path::Path::new(&format!("{path}.{}.tmp", std::process::id())).exists());
+    }
+
+    #[test]
+    fn a_staged_copy_that_cannot_be_made_falls_back_to_a_write_in_place() {
+        // Any kind of create error, not only access denied: a name too long, a share.
+        for kind in [std::io::ErrorKind::InvalidFilename, std::io::ErrorKind::PermissionDenied, std::io::ErrorKind::Other] {
+            let path = scratch("nocopy.txt");
+            std::fs::write(&path, b"old").unwrap();
+            let r = super::write_file_with(&path, b"new", |_| Err::<std::fs::File, _>(std::io::Error::from(kind)), |_, _| unreachable!());
+            assert!(r.is_ok(), "{kind:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"new", "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_nul_in_the_file_does_not_cut_the_text_in_the_editor() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, ES_MULTILINE, WS_POPUP};
+        let class = super::wide("Edit");
+        let e = unsafe { CreateWindowExW(0, class.as_ptr(), std::ptr::null(), WS_POPUP | ES_MULTILINE as u32, 0, 0, 100, 100, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
+        assert!(!e.is_null());
+        let mut text: Vec<u16> = "ab\0cd".encode_utf16().collect();
+        super::nul_to_space(&mut text);
+        super::set_edit_text(e, &text);
+        assert_eq!(super::get_edit_text(e), "ab cd".encode_utf16().collect::<Vec<_>>());
+        unsafe { DestroyWindow(e) };
+    }
+
+    #[test]
+    fn save_creates_a_new_file() {
+        let path = scratch("fresh.txt");
+        let _ = std::fs::remove_file(&path);
+        super::write_file(&path, b"hello").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello");
+    }
+}
+
+#[cfg(test)]
+mod viewer_routing_tests {
+    use super::*;
+
+    #[test]
+    fn routes_all_document_and_media_formats() {
+        assert_eq!(route_doc_kind("report.pdf"), DocKind::Pdf);
+        assert_eq!(route_doc_kind("data.csv"), DocKind::Csv);
+        assert_eq!(route_doc_kind("data.TSV"), DocKind::Csv);
+        assert_eq!(route_doc_kind("letter.rtf"), DocKind::Rtf);
+        assert_eq!(route_doc_kind("memo.docx"), DocKind::Docx);
+        assert_eq!(route_doc_kind("budget.xlsx"), DocKind::Spreadsheet);
+        assert_eq!(route_doc_kind("legacy.xls"), DocKind::Spreadsheet);
+        assert_eq!(route_doc_kind("binary.xlsb"), DocKind::Spreadsheet);
+        assert_eq!(route_doc_kind("calc.ods"), DocKind::Spreadsheet);
+        assert_eq!(route_doc_kind("bundle.zip"), DocKind::Zip);
+        assert_eq!(route_doc_kind("README.md"), DocKind::Markdown);
+        assert_eq!(route_doc_kind("notes.txt"), DocKind::Text);
+        assert!(matches!(route_doc_kind("photo.png"), DocKind::Image(image_view::ImageKind::Raster(_))));
+        assert!(matches!(route_doc_kind("icon.svg"), DocKind::Image(image_view::ImageKind::Svg)));
+    }
+}

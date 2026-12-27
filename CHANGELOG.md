@@ -1,0 +1,254 @@
+# Changelog
+
+<!-- Newest on top. Format: `YYYY-MM-DD — version: what changed`. -->
+
+- 2026-12-16 — 0.16.0:
+  - **Notepad rebrand & icon kit**: renamed application, binary, installer, manifests, file associations, and jump lists from `RENotepad` to `Notepad` with a new `Notepad.ico` icon kit.
+  - **Session restore**: automatic workspace, tab, cursor, and unsaved buffer persistence across launches.
+  - **Split preview**: side-by-side live Markdown preview alongside the editor pane.
+  - **Unified suite design system**: integrated `suite-tokens` palette tokens, ochre active-tab ink accent, and embedded `Geist` / `GeistMono` UI typography in dark and light modes.
+- 2026-12-14 — 0.15.1:
+  - **Table viewer UI polish (`.csv`, `.tsv`, `.xlsx`/`.xls`/`.xlsb`/`.ods`, `.zip`)**:
+    - Subclassed and custom-painted `SysHeader32` (`WM_PAINT`, `WM_PRINTCLIENT`, `HDM_LAYOUT`) with a 30 px DPI-scaled header bar matching the sidebar header, readable semibold text (`#E4E4E4` dark / `#1F1F1F` light), subtle surface fill (`#252526` dark / `#F3F3F3` light), column separators, and a crisp bottom hairline — fixing unreadable dark-on-dark column headers in Dark Mode.
+    - Removed `LVS_EX_GRIDLINES` completely and switched to `NM_CUSTOMDRAW` for subtle theme-aware row dividers (`#2C2C2C` dark / `#E8E8E8` light), gentle alternating row tinting on populated rows only, and clean empty-canvas fill below the last row (eliminating bright white gridlines and trailing vertical column rules).
+    - Increased row height to 28 px logical (DPI-scaled) with 12 px horizontal cell padding for left-aligned text and right-aligned numeric columns, and polished the bottom sheet-switcher bar styling in both Dark and Light modes.
+  - Visually verified all 9 native viewer formats (`.csv`, `.tsv`, `.xlsx`, `.zip`, `.pdf`, `.rtf`, `.docx`, `.png`, `.svg`) in both Dark and Light modes.
+- 2026-12-14 — 0.15.0:
+  - Native Document & Media Viewing (all phases) with zero WebView2, Electron, or external PDF DLLs:
+    - **PDF viewer (`.pdf`)**: built on Windows 10/11 `Windows.Data.Pdf` + Win32 COM `PdfCreateRenderer` (`IPdfRendererNative::RenderPageToDeviceContext`) directly into Direct2D, with vertical scrolling, crisp >400% zoom, Fit width (`Ctrl+0` / `W`) & Fit page (`F` / `P`), password prompt for protected PDFs, and `Page X of Y` in the status bar.
+    - **Virtual Table viewer (`.csv`, `.tsv`)**: native Win32 virtual `SysListView32` (`LVS_OWNERDATA`) with delimiter auto-detection (`,`, `;`, tab), right-aligned numeric columns, dark/light custom-drawn headers & alternating rows, DPI scaling, and live **Table ↔ Raw text** toggle.
+    - **RTF viewer (`.rtf`)**: native RichEdit streaming (`EM_STREAMIN` / `SF_RTF`) with live **Preview ↔ Raw text** toggle.
+    - **Spreadsheets (`.xlsx`, `.xls`, `.xlsb`, `.ods`)**: pure-Rust `calamine` feeding the virtual `SysListView32` table viewer with a compact themed bottom sheet-switcher bar.
+    - **Word (`.docx`)**: pure-Rust `docx-lite` streaming headings, bold/italic/underline runs, lists, and tables directly into RE:Notepad's existing RichEdit preview.
+    - **ZIP Archive Peek (`.zip`)**: pure-Rust `zip` listing archive entries (name/path, uncompressed size, compressed size, ratio, modified date) in the virtual `SysListView32` table viewer.
+- 2026-12-14 — 0.14.3:
+  - Left sidebar UX overhaul: added a compact 28px custom-painted sidebar header
+    with root folder title and quick action buttons (New file, New folder,
+    Collapse all, More menu), and flattened root children directly under the
+    header with top-level expand chevrons (TVS_LINESATROOT).
+  - Prompt-first New file / New folder using the Windows 11 content dialog with
+    live filename validation: cancelling leaves no stray files on disk, and
+    creating a file opens it immediately in a tab.
+  - Modernized sidebar interactions: single-click to open files and toggle
+    folders, Ctrl+B to toggle sidebar visibility, Ctrl+Shift+E to focus the
+    sidebar without hiding it (with status feedback on narrow windows), hover
+    tooltips for clipped paths/symlinks (TVS_INFOTIP), always-visible toolbar
+    sidebar toggle button, Copy relative path, View › Reveal active file in
+    pane, in-place folder rename preserving expanded subtrees, and splitter
+    hover accent highlight, double-click width reset, and drag-to-collapse.
+- 2026-12-14 — 0.14.2:
+  - Fixed jittery left sidebar resizing by replacing sequential MoveWindow calls
+    with an atomic BeginDeferWindowPos / DeferWindowPos / EndDeferWindowPos
+    transaction and SWP_NOCOPYBITS on the editor/gutter/viewer panes during drag.
+  - Tracked exact physical pixel width during splitter drags (avoiding 96-DPI
+    round-trip quantization jumps and redundant vertical-move layouts), invalidated
+    only the splitter strip, and skipped top-chrome repaints when 
+cPaint is below
+    the tab/menu bar.
+- 2026-12-14 — 0.14.1:
+  - Non-blocking in-tab binary & non-text file gate (VS Code style): opening
+    archives, Office documents (`.xlsx`, `.docx`, `.pptx`, `.pdf`), executables
+    (`.exe`, `.dll`), media, fonts, databases, or sniffed binary files now shows
+    a centered confirmation card with **Open as text** (read-only, syntax
+    highlighting off), **View hex** (instant 64 KB read-only hex+ASCII preview),
+    and **Close tab**.
+  - Smart 8 KB prefix sniffing accurately distinguishes UTF-16 LE/BE (with or
+    without BOM), UTF-8 multibyte text, and ANSI escape logs from binary files,
+    and blocks `Ctrl+S` on read-only binary/hex views to prevent file corruption.
+- 2026-12-14 — 0.14.0:
+  - Built-in image viewer for PNG, JPEG, GIF, BMP, ICO, TIFF, WebP/HEIF/AVIF
+    (via Windows WIC) and SVG/SVGZ (via Direct2D with CSS `<style>` inlining),
+    complete with checkerboard transparency, zoom/pan, and a menu-bar toggle to
+    inspect SVG source (*View code*) or raster hex/ASCII (*View hex*).
+  - Non-blocking in-tab large-file gate: files above 10 MB show a centered
+    confirmation screen before loading, and open with syntax highlighting and
+    JSON auto-formatting turned off to keep large files responsive.
+  - Flexible file associations (*Settings › File associations...*) with live
+    Default/Registered/Off status for 17 built-in extensions plus custom
+    extensions (`.rs`, `.py`, `.ps1`, `.env`, etc.) registered per-user without
+    admin rights, paired with a subtle *Set as default* menu-bar button that
+    hides automatically once `.txt` is assigned to RENotepad.
+  - Taskbar Jump List *Recent* history fix using `SHARD_APPIDINFOLINK` so
+    recently opened files appear in the taskbar Jump List regardless of file
+    extension or `.txt` default handler.
+  - Line numbers gutter and folder pane are now enabled by default.
+- 2026-12-14 — 0.13.2:
+  - Line numbers gutter (*View › Line numbers*) with a persistent quick toggle
+    button in the menu bar. Auto-sizes to the file's digit count, scales with
+    editor zoom and DPI, handles word wrap cleanly, highlights the active line,
+    and jumps to a line when clicked.
+- 2026-12-14 — 0.13.1:
+  - Subtle update notifications: when a newer release is available on startup,
+    a small accent dot appears on the settings gear instead of a status-bar
+    banner. Opening Settings clears the gear dot for the rest of the session
+    (until restart), while *Check for updates* keeps a matching dot.
+- 2026-12-14 — 0.13.0:
+  - Syntax colors for code and markup files: YAML, XML, Python, Rust,
+    JavaScript/TypeScript, C/C++, C#, Java, Go, Shell/PowerShell, SQL, CSS,
+    and HTML join JSON, `.env`, INI, TOML, and `.properties` under
+    *View › Syntax colors*, backed by a cached line lexer and reusable paint
+    buffers so large files stay fast.
+  - Quick Open (`Ctrl+Shift+P` or *File › Quick open*): fuzzy-search and
+    open any file in the active folder pane root (or the current file's
+    folder) with a theme-aware dark/light picker.
+  - External file change detection on window focus (prompts to reload or keep
+    your edits when a file changes on disk) and *View › Follow tail* to
+    auto-reload and track appended log files.
+  - Native Windows ARM64 releases (`RENotepad-0.13.0-arm64-setup.exe` and
+    portable zip) alongside x64, plus a Scoop/Winget manifest generator and
+    published Code signing policy.
+- 2026-12-10 — 0.12.1:
+  - Colored files (JSON, `.env`, INI, TOML) no longer flicker. Before, each
+    repaint first cleared part of the editor to the background color for a
+    moment, which showed as a flash, most on fast (120 Hz and up) monitors.
+  - Colored files feel faster, most with word wrap on and in a tall window.
+    The arrow keys and a click no longer repaint the text around the caret,
+    a typed character repaints only its own lines (before: down to the
+    bottom of the window), selecting with the mouse repaints only the part
+    that changed, and a key that scrolls repaints only the new line. An
+    arrow key in a colored file now costs about what it costs in a plain
+    file.
+- 2026-12-10 — 0.12.0:
+  - Colors for `.env` and INI files. In `.env` files (`.env`, `.env.local`,
+    `.env.production`, `prod.env`…), names, `export`, quoted values,
+    `${VAR}` references and `#` comments each get a color. INI files (`.ini`,
+    `.cfg`, `.conf`, `.inf`, `.editorconfig`, `.gitconfig`, `.npmrc`) show
+    `[sections]`, keys, quoted values, numbers, `true` / `yes` / `on` and
+    comments. TOML files and Cargo.lock get tables, keys, strings, numbers
+    and dates, and Java `.properties` files get keys and comments.
+    *View › Syntax colors* turns them off with the JSON colors.
+  - Code blocks marked `ini`, `toml`, `env` or `properties` in the Markdown
+    preview get the same colors as the editor.
+  - A colored line with a tab in the middle (for example `key<Tab>= value`)
+    no longer shows plain when no line on the screen starts with a tab.
+- 2026-12-10 — 0.11.0:
+  - Colors for JSON files. Keys, text, numbers, `true` / `false` / `null`
+    and comments each get a color, in dark and light mode. This works for
+    `.json`, `.jsonc`, `.json5`, `.jsonl`, `.ndjson`, `.geojson`, `.har`,
+    `.webmanifest` and `.babelrc`-style files. Big files stay fast, because
+    only the lines on the screen get colors. Turn it off with
+    *View › Syntax colors*. Other files, Windows high contrast and printing
+    stay plain.
+  - The margin around the text no longer disappears after a switch between
+    dark and light mode.
+  - A file with a NUL (zero) byte no longer shows only the text before it.
+    Each NUL opens as a space, so a save no longer cuts the file short.
+  - When a save cannot write the file (for example, a full disk), the old file
+    stays as it was and you see the error.
+  - Two quick presses of Left or Right in the menu bar now move two menus.
+  - Find and Replace no longer changes the text of a tab that shows its
+    Markdown preview.
+  - In the Markdown preview, `&nbsp;` keeps its space, and a blank line in a
+    folded (`>`) front matter value no longer adds an extra line.
+- 2026-12-10 — 0.10.0:
+  - The folder pane follows the file you open. When the tree shows a folder
+    that the app picked from an open file, opening a file in another folder
+    moves the tree to that folder and shows the file in bold. A folder you
+    picked yourself (*File › Open folder*, a folder on the command line,
+    *Set as root*) stays where it is. A saved root with no kind counts as
+    automatic.
+- 2026-11-28 — 0.9.0:
+  - A minified `.json` file opens formatted, with a two-space indent. The tab
+    is not marked as changed. A save writes the formatted text. Turn it off in
+    the gear menu: *Format minified JSON files on open*.
+  - Edit › Format JSON (Shift+Alt+F) formats any JSON text as one undo step.
+    In text that is not JSON, the caret goes to the error.
+  - The installer lists RE:Notepad for `.jsonl` and `.ndjson` files too.
+- 2026-11-28 — 0.8.0:
+  - Undo and redo now have many levels (Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z).
+    Undo back to the last save clears the unsaved dot.
+  - Faster with word wrap on. Undo on a 500 KB file takes about 10 ms instead
+    of up to 235 ms. Delete takes about 4 ms instead of 85 ms. Word wrap on a
+    500 KB line takes 0.3 s instead of 4.5 s.
+  - Tab and Shift+Tab indent and outdent the selected lines. In a file indented
+    with spaces, Tab types spaces.
+  - Ctrl+D duplicates the line at the caret or the selected lines.
+  - The bracket at the caret and its partner get a box: `()`, `[]`, `{}`.
+- 2026-11-28 — 0.7.3:
+  - The folder pane button at the left of the menu bar now hides when no
+    folder is open and the tab has no saved file. A click there could only ask
+    for a folder, which File › Open folder already does.
+- 2026-11-28 — 0.7.2:
+  - Faster: a 5 MB file opens about 1.5x faster, the app starts about 10%
+    faster, and a Markdown preview with a large picture shows about 2.6x faster.
+    The README's Performance section has the numbers.
+  - A file opened just before you close the app, or printed with `/P`, now
+    still reaches Windows' recent list and the taskbar jump list.
+  - Opening a file that is already open moves it to the top of Windows' recent
+    list and the jump list too, not only of File › Recent files.
+- 2026-11-28 — 0.7.1:
+  - Markdown preview: a word with an accent or a non-Latin letter before a dot
+    (`Café.`) closed the app. It now shows.
+  - `<details open>` starts open, as on GitHub. A click closes it.
+  - A `<pre>` with no `</pre>` now shows the rest of the file, not nothing.
+  - Deep nesting in front matter, a huge `<ol start>`, a huge picture size or
+    a long run of `&` can no longer close or freeze the app.
+  - A list that starts at 0 inside another list shows `0.`, not `.`.
+  - A `<details>` in a table cell no longer opens a closed block around the table.
+  - After Save As to another folder, the preview shows the pictures of the new
+    folder. Opening a file resets the open or closed state of its `<details>`.
+
+- 2026-11-28 — 0.7.0:
+  - The Markdown preview looks like GitHub's rendering: GitHub's colors, sizes
+    and spacing, underlined h1 and h2, quote bars, code blocks with syntax
+    colors, bordered tables, and nested lists numbered 1, i, a.
+  - Front matter shows as a table of keys and values, as on GitHub.
+  - Alerts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`),
+    footnotes, `:emoji:` codes and bare `www.` / `https://` / email links.
+  - The HTML that GitHub keeps: alignment, `<img>`, `<details>` that open on a
+    click, `<kbd>`, `<sub>`, `<sup>`, `<mark>` and more. Other tags go and
+    keep their text. `<script>` and `<style>` show as text.
+  - Images from files on your PC show in the preview. Web images show their
+    alt text: the preview loads nothing from the internet.
+
+- 2026-11-27 — 0.6.1:
+  - Markdown preview: front matter at the top of a file (YAML between `---`
+    lines, or TOML between `+++` lines) shows as a block of its own text. Before,
+    it showed as a rule and a heading.
+  - Inline code in a heading has the size of the heading, and its gray box
+    no longer reaches above or below the line.
+  - A heading as the first line of a list item (`- # Title`) keeps its bullet
+    on the same line.
+  - An image whose alt text starts with code or emphasis shows its label
+    correctly.
+
+- 2026-11-27 — 0.6.0:
+  - **Folder pane:** a tree of one folder at the left of the window, off until
+    you turn it on (*File › Open folder*, *View › Folder pane*, the button at
+    the left of the menu bar, Ctrl+Shift+E, or a folder on the command line).
+    Open files as tabs, see changes on disk at once, and make, rename, delete
+    (to the Recycle Bin) or reveal files from the right-click menu.
+  - New screenshots.
+
+- 2026-11-27 — 0.5.1:
+  - The Markdown preview and the status bar paint correctly when you make the
+    window larger.
+  - A preview link to a network path (`//server/share/file.md`) does nothing:
+    a click could send your Windows sign-in to that server.
+  - *File › Recent files*: a file on an unplugged drive keeps its entry, and
+    opening a file that is already open moves it to the top.
+  - Setup offers to bring over Notepad's pinned files only once, also when you
+    leave the box unchecked.
+- 2026-11-27 — 0.5.0:
+  - Markdown preview: a *Preview* button for `.md` files, also *View › Markdown
+    preview* (Ctrl+Shift+M).
+  - *File › Recent files*: the last 10 files, seeded once from Notepad's
+    recent files.
+  - Fixed a crash when typing with the cursor scrolled out of view (word wrap on).
+- 2026-10-13 — 0.4.0:
+  - Brings over the files pinned to Notepad's taskbar jump list: offered by the
+    installer, and *Settings › Import pinned files from Notepad*. Pins to files
+    that no longer exist are skipped.
+  - *File › Pin to jump list* pins the open file, even with Windows' recent
+    items turned off.
+  - RENotepad has its own taskbar identity, so its jump list stays the same
+    across updates. If you pinned 0.3.0 to the taskbar, unpin it and pin it again.
+- 2026-10-13 — 0.3.0:
+  - Checks GitHub for a newer version at startup and shows a notice in the
+    status bar; *Settings › Check for updates* does it on demand.
+  - Installer and portable zip.
+  - Windows 11 style dialogs for prompts, Go to line and About.
+- 2026-10-13 — 0.2.0: renamed RE:Notepad. Windows 11 look (title bar with tabs,
+  flat menu bar, settings gear, status bar with character count), tabs, Save
+  all, its own icon, an About box with the story.
+- 2026-10-13 — 0.1.0: the full Windows 10 Notepad feature set, dark mode by default.
