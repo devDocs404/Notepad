@@ -25,12 +25,14 @@ jobs:
           fi
       - name: Tests
         run: cargo test --locked --no-fail-fast -p np-core -p np-editor -p suite-theme -p suite-ui -p suite-platform -p np-viewers -p np-desktop
-      - name: Release size (5 MB at most)
+      - name: Release size (macOS 5 MB, Linux 9 MB at most)
+        env:
+          LIMIT: ${{ runner.os == 'Linux' && 9 || 5 }}
         run: |
           cargo build --release --locked -p np-desktop
           size=$(($(wc -c < target/release/notepad-next)))
           echo "notepad-next is $size bytes"
-          if [ $size -gt $((5 * 1024 * 1024)) ]; then echo "::error::notepad-next is over 5 MB"; exit 1; fi
+          if [ $size -gt $((LIMIT * 1024 * 1024)) ]; then echo "::error::notepad-next is over $LIMIT MB"; exit 1; fi
 
   test:
     runs-on: windows-latest

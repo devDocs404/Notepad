@@ -36,7 +36,7 @@ Each limit becomes a CI check where the number is stable, so a change that break
 
 | Goal | Limit |
 |---|---|
-| Download size | One executable, 5 MB or less per OS. Stretch goal 4 MB |
+| Download size | One executable: 5 MB or less on Windows and macOS (stretch goal 4 MB), 9 MB or less on Linux |
 | Start to first paint | 80 ms or less on Windows, and no slower than 0.16.0 under the same test |
 | Key press to paint | Under 8 ms in a 5 MB file |
 | Idle | No CPU use: no timers or animation when nothing changes |

@@ -21,3 +21,4 @@ The first lines were taken from the repo on 2026-12-27.
 - 2026-12-27: The new app is built beside the current one as `notepad-next`, with its own settings folder | nobody loses a session, and the Win32 app stays releasable
 - 2026-12-27: suite-theme is edited in design-system and copied to each app; one `suite/theme.toml` in the config folder colours all of them, with a switch in each app | one change recolours the suite
 - 2026-12-27: The project lives in its own repository with a fresh history, starting at 0.16.0. The old fork is devDocs404/Notepad-old-fork; its history is also in the local branch old-history | it is no longer a fork of RENotepad
+- 2026-12-27: The Linux app may be 9 MB; Windows and macOS stay at 5 MB | Linux has no built-in image decoding and needs X11, Wayland and D-Bus code
