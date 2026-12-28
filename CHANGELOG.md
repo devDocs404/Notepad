@@ -2,6 +2,10 @@
 
 <!-- Newest on top. Format: `YYYY-MM-DD — version: what changed`. -->
 
+- 2026-12-28 — 0.17.0:
+  - **Themes**: choose a theme for light and one for dark. *Settings › Theme › New theme from this one* makes a small text file; save it and every open window changes at once. The preview, tables and dialogs follow the theme too.
+  - **Settings in a file**: your choices now live in `settings.toml`, easy to copy to another PC. Existing settings are taken over once.
+  - **Preview of the new Notepad for Windows, macOS and Linux**: the `Notepad-next-…` files. It has tabs, a command palette, themes, session restore, and Markdown, image, table and Word viewers. It is early: tested automatically on all three systems, but not yet tried by hand on a real Mac or Linux desktop. The macOS app is not notarized by Apple, so macOS warns the first time.
 - 2026-12-16 — 0.16.0:
   - **Notepad rebrand & icon kit**: application, binary, installer, manifests, file associations, and jump lists are now named `Notepad`, with a new `Notepad.ico` icon kit.
   - **Session restore**: automatic workspace, tab, cursor, and unsaved buffer persistence across launches.
