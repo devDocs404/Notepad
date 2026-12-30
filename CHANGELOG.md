@@ -2,6 +2,16 @@
 
 <!-- Newest on top. Format: `YYYY-MM-DD — version: what changed`. -->
 
+- 2026-12-31 — 0.20.0:
+  - **A tab can become its own window**: drag it out of the row of tabs, or right-click it and choose *Move tab to a new window*. Unsaved text goes with it.
+  - **Right-click in the text** opens a menu: Undo, Cut, Copy, Paste, Delete, Select all and Find.
+  - **Many tabs**: names stay readable, the tabs scroll, and a button lists all open tabs. `Ctrl+Shift+T` brings back the tab you closed last, also with text that was not saved.
+  - **Buttons say their name** and shortcut when the mouse rests on them, and a tab shows where its file is.
+  - **Folder pane**: new files show up by themselves, and a right-click no longer moves the mark of the open file.
+  - **Word wrap** is now on for text and off for code; each has its own switch. If you had set it yourself, your choice stays. The status bar counts words.
+  - **Settings** has four pages, with accent colors to click. The search still looks on all of them.
+  - **Clearer**: the encoding menu explains its two parts, the save question names the file and its folder, and the search separates files from commands.
+  - **Also**: Find and Replace fit in a small window, Markdown has colors while you edit, and menus have a softer shadow in light mode.
 - 2026-12-30 — 0.19.0:
   - **One window**: a file you open goes into the Notepad that is already open, as a new tab, and the window comes to the front, also when it was minimized. `Ctrl+Shift+N` still makes a second window. Windows only so far.
   - **A clearer menu**: one panel with File, Edit, View, Tools and Settings. Choices that are on or off have a checkbox, names are plainer, and the last line explains the item you point at, or why it can't be used now. Rare commands are in `Ctrl+Shift+P`.

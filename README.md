@@ -53,7 +53,7 @@ Since 0.18 this is a new app with its own interface. The classic app (up to 0.17
 
 
 - **External changes & log tailing:** Open files detect external disk modifications on window activation and prompt to reload or keep local edits. *Tools › Follow new lines* keeps showing new lines of a log.
-- **Status bar:** Displays cursor line/column, character count (with selection counts), zoom level, line-ending format, and text encoding.
+- **Status bar:** Shows the word count (also of a selection), line and column, zoom, line ends and encoding. Rest the mouse on a part to see what it does.
 - **Encodings & line endings:** Full support for ANSI, UTF-8, UTF-8 with BOM, and UTF-16 LE/BE using Windows 10 Notepad's detection rules. Windows (CRLF), Unix (LF), and classic Mac (CR) line endings are preserved verbatim, including mixed endings within a single file.
 - **`.LOG` journaling:** Files beginning with `.LOG` automatically append a timestamp on open.
 - **Command line:** `Notepad [/A|/W] [file]`, `Notepad /P file` (print), or `Notepad C:\path\to\folder` (open directly in the folder pane).
@@ -96,7 +96,8 @@ Files that Notepad can't show, such as programs and videos, are fainter in the f
 | Shortcut | Action |
 |---|---|
 | `Ctrl+N`, `Ctrl+T` | New tab |
-| `Ctrl+Shift+N` | New window |
+| `Ctrl+Shift+N` | New window (or drag a tab out of the strip) |
+| `Ctrl+Shift+T` | Reopen the tab you closed last, with its text |
 | `Ctrl+W`, `Ctrl+F4`, middle-click tab | Close tab |
 | `Ctrl+Shift+W` | Close window |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
@@ -109,7 +110,7 @@ Files that Notepad can't show, such as programs and videos, are fainter in the f
 | `F5` | Time and date |
 | `Ctrl+D` | Duplicate line |
 | `Shift+Alt+F` | Format JSON |
-| `Alt+Z` | Word wrap |
+| `Alt+Z` | Word wrap (text and code files each remember their own) |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0`, `Ctrl+Wheel` | Zoom in / out / reset |
 | `Ctrl+Shift+M`, `Ctrl+Alt+M` | Markdown preview, preview beside the text |
 | `Ctrl+B`, `F11` | Folder pane, focus mode |

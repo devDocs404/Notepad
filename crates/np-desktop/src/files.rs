@@ -7,14 +7,17 @@ use np_core::session::{self, Session, TabEntry};
 use np_core::{json, markdown, syntax, text};
 use np_editor::Editor;
 use np_viewers::{Markdown, View};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use suite_ui::accesskit::Role;
-use suite_ui::{space, Icon, Id, Look, Rect, Ui, BODY, SMALL, TITLE};
+use suite_ui::{space, Icon, Id, Look, MenuItem, Rect, Ui, BODY, SMALL, TITLE};
 
 const MAX_FILE: u64 = 1 << 30;
 const LARGE: u64 = 10 * 1024 * 1024;
 const HEX_MAX: usize = 1024 * 1024;
+/// The new window renames the list of a moved tab to this once it has the text.
+pub const TAKEN: &str = "taken";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Show {
@@ -35,7 +38,44 @@ pub struct Doc {
     preview_at: Option<Instant>,
     /// Where the text was scrolled to when the preview last followed it.
     scrolled: f32,
+    words: Words,
 }
+
+/// The word count and what it is for.
+#[derive(Default)]
+struct Words {
+    rev: Option<u64>,
+    all: usize,
+    sel: (Range<usize>, usize),
+    due: Option<Instant>,
+}
+
+/// Words between white space. Chinese and Japanese write none, so there each character counts.
+fn count_words(t: &[u16]) -> usize {
+    let mut inside = false;
+    let mut n = 0;
+    for &u in t {
+        let alone = matches!(u, 0x3041..=0x30FF | 0x3400..=0x9FFF);
+        let space = char::from_u32(u as u32).is_some_and(char::is_whitespace);
+        n += (alone || !space && !inside) as usize;
+        inside = !alone && !space;
+    }
+    n
+}
+
+/// A tab that was closed, to bring it back.
+pub struct Closed {
+    at: usize,
+    path: Option<PathBuf>,
+    /// None: too big to keep, so it opens from its file.
+    tab: Option<Tab>,
+}
+
+/// So many closed tabs are kept, and only texts up to this size.
+const CLOSED: usize = 10;
+const CLOSED_TEXT: usize = 1 << 20;
+/// Longer texts have no word count: it would slow down the typing.
+const WORDS_MAX: usize = 1 << 20;
 
 pub enum Body {
     Text(Box<Doc>),
@@ -86,6 +126,11 @@ impl Tab {
         matches!(self.body, Body::Gate(GateKind::Binary { .. }, _))
     }
 
+    /// Code by its name, or the bytes of a file: line breaks have a meaning there.
+    pub fn is_code(&self) -> bool {
+        self.text().is_some_and(|d| d.read_only) || self.path.as_ref().and_then(|p| syntax::kind(&p.to_string_lossy())).is_some_and(|k| k != syntax::Kind::Markdown)
+    }
+
     pub fn is_markdown(&self) -> bool {
         self.text().is_some() && self.path.as_ref().is_some_and(|p| markdown::is_markdown(&p.to_string_lossy()))
     }
@@ -99,6 +144,15 @@ impl Tab {
 fn stamp(p: &Path) -> Option<(SystemTime, u64)> {
     let m = std::fs::metadata(p).ok()?;
     Some((m.modified().ok()?, m.len()))
+}
+
+/// A long name without its middle: the start and the type say which file it is.
+fn short_name(name: &str) -> String {
+    let c: Vec<char> = name.chars().collect();
+    if c.len() <= 40 {
+        return name.into();
+    }
+    c[..24].iter().chain(&['…']).chain(&c[c.len() - 14..]).collect()
 }
 
 fn lossy(p: &Path) -> String {
@@ -160,7 +214,7 @@ impl App {
 
     fn doc(&self, text: &[u16], enc: Encoding) -> Doc {
         let editor = Editor::new(text, self.fonts.clone(), self.theme.colors);
-        Doc { editor, encoding: enc, show: Show::Text, follow: false, read_only: false, preview: None, preview_rev: 0, preview_at: None, scrolled: 0.0 }
+        Doc { editor, encoding: enc, show: Show::Text, follow: false, read_only: false, preview: None, preview_rev: 0, preview_at: None, scrolled: 0.0, words: Words::default() }
     }
 
     fn push(&mut self, path: Option<PathBuf>, body: Body) {
@@ -202,11 +256,12 @@ impl App {
         let (s, theme, focus) = (&self.settings, self.theme.clone(), self.focus_mode);
         for t in &mut self.tabs {
             let kind = t.path.as_ref().and_then(|p| syntax::kind(&p.to_string_lossy()));
+            let wrap = if t.is_code() { s.wrap_code } else { s.wrap };
             if let Body::Text(d) = &mut t.body {
                 d.editor.set_font_size(s.size as f32 * t.zoom as f32 / 100.0);
                 d.editor.set_line_height(s.line_height as f32);
                 d.editor.set_ligatures(s.ligatures);
-                d.editor.set_wrap(s.wrap);
+                d.editor.set_wrap(wrap && !d.read_only);
                 d.editor.set_line_numbers(s.line_numbers && !focus);
                 d.editor.set_read_only(d.read_only);
                 d.editor.set_syntax(kind.filter(|_| s.syntax), theme.syntax);
@@ -485,6 +540,43 @@ impl App {
 
     // ------------------------------------------------------------ close
 
+    pub(crate) fn can_move(&self, i: usize) -> bool {
+        self.tabs.len() > 1 && !matches!(self.tabs[i].body, Body::Settings)
+    }
+
+    /// Gives a tab its own window, with the text that is not saved. It stays here until that window has it.
+    pub(crate) fn move_out(&mut self, id: u64, at: Option<(f32, f32)>) {
+        let Some(i) = self.index(id).filter(|&i| self.can_move(i)) else { return };
+        self.save_state();
+        let dir = self.config.join("moving").join(format!("{}-{id}", std::process::id()));
+        let kept = self.tabs[i].kept.take();
+        let moved = std::fs::create_dir_all(&dir).is_ok() && self.write_tabs(&dir, Some(id)) && self.host.move_out(&dir, at);
+        self.tabs[i].kept = kept;
+        let _ = std::fs::remove_dir_all(&dir);
+        if !moved {
+            return self.error("Couldn't move this tab to a new window. It is still here, with all its text.");
+        }
+        self.drop_tab(i, false);
+        // Or it would come back here too at the next start.
+        self.save_session();
+    }
+
+    /// The other side of `move_out`, in the new window. False: the old one still has the tab.
+    pub fn take_tab(&mut self, dir: &Path) -> bool {
+        let Some(s) = session::load_manifest(dir) else { return false };
+        self.tabs.clear();
+        self.read_tabs(dir, &s);
+        if self.tabs.is_empty() {
+            // An empty Untitled tab is not in the list; anything else that is missing could not be read.
+            if s.tabs.iter().any(|e| e.path.is_some() || e.has_buffer) {
+                return false;
+            }
+            self.new_tab();
+        }
+        self.follow_tab();
+        std::fs::rename(dir.join("session.bin"), dir.join(TAKEN)).is_ok()
+    }
+
     pub(crate) fn close_tab(&mut self, id: u64) {
         let Some(i) = self.index(id) else { return };
         if self.tabs.len() == 1 && !matches!(self.tab().body, Body::Settings) {
@@ -493,7 +585,21 @@ impl App {
         if self.tabs[i].modified() && !self.discarded.contains(&id) {
             return self.ask_save(i, Act::CloseTab(id));
         }
-        self.tabs.remove(i);
+        self.drop_tab(i, true);
+    }
+
+    fn drop_tab(&mut self, i: usize, keep: bool) {
+        let t = self.tabs.remove(i);
+        let id = t.id;
+        if keep && !matches!(t.body, Body::Settings) && !t.unsupported() && !t.untouched() {
+            let small = t.text().is_some_and(|d| d.editor.length() <= CLOSED_TEXT);
+            if small || t.path.is_some() {
+                self.closed.push(Closed { at: i, path: t.path.clone(), tab: small.then_some(t) });
+                if self.closed.len() > CLOSED {
+                    self.closed.remove(0);
+                }
+            }
+        }
         if let Some(dir) = &self.session {
             session::remove_buffer(dir, id);
         }
@@ -505,12 +611,40 @@ impl App {
         self.save_at = Some(self.now + Duration::from_millis(200));
     }
 
+    /// Brings back the tab that was closed last, with its text and Undo.
+    pub(crate) fn reopen_tab(&mut self) {
+        let Some(c) = self.closed.pop() else { return };
+        let open = c.path.as_ref().and_then(|p| self.tabs.iter().position(|t| t.path.as_ref() == Some(p)));
+        let Some(mut t) = c.tab else {
+            return self.open_path(&c.path.expect("a tab without its text has a path"), None);
+        };
+        match open {
+            Some(i) if !t.modified() => return self.select(i),
+            // The file is open again. This one has text that is not in it: it comes back without a name.
+            Some(_) => (t.path, t.stamp) = (None, None),
+            None => {}
+        }
+        t.kept = None;
+        self.discarded.remove(&t.id);
+        if let Body::Text(d) = &mut t.body {
+            d.editor.set_colors(self.theme.colors);
+            d.editor.fonts_changed();
+        }
+        let old = (self.tabs.len() == 1 && self.tab().untouched()).then(|| self.tabs.remove(0));
+        let i = if old.is_some() { 0 } else { c.at.min(self.tabs.len()) };
+        self.tabs.insert(i, t);
+        self.configure_tabs();
+        self.select(i);
+        self.save_at = Some(self.now + Duration::from_millis(200));
+    }
+
     fn ask_save(&mut self, i: usize, then: Act) {
         self.select(i);
         let id = self.tabs[i].id;
-        let name = self.tabs[i].path.as_ref().map_or("Untitled".into(), |p| lossy(p));
+        let name = short_name(&self.tabs[i].title());
+        let folder = self.tabs[i].path.as_deref().and_then(Path::parent).map_or("A new text that has no file yet".into(), lossy);
         let then = Box::new(then);
-        self.dialog(NAME, format!("Do you want to save changes to {name}?"), vec![("Save", Act::SaveThen(id, then.clone())), ("Don't save", Act::Discard(id, then)), ("Cancel", Act::Nothing)]);
+        self.dialog_about(format!("Save changes to {name}?"), folder, "If you don't save, your changes are lost.", vec![("Save", Act::SaveThen(id, then.clone())), ("Don't save", Act::Discard(id, then)), ("Cancel", Act::Nothing)]);
     }
 
     /// With the session on, unsaved text stays for the next start and nothing is asked.
@@ -542,11 +676,16 @@ impl App {
     pub fn save_session(&mut self) -> bool {
         self.save_state();
         let Some(dir) = self.session.clone().filter(|_| self.settings.restore) else { return true };
+        self.write_tabs(&dir, None)
+    }
+
+    /// All tabs, or only this one.
+    fn write_tabs(&mut self, dir: &Path, only: Option<u64>) -> bool {
         let mut ok = true;
         let mut tabs = Vec::new();
         let mut active = 0;
         for (i, t) in self.tabs.iter_mut().enumerate() {
-            if matches!(t.body, Body::Settings) {
+            if matches!(t.body, Body::Settings) || only.is_some_and(|id| t.id != id) {
                 continue;
             }
             if i == self.current {
@@ -580,7 +719,7 @@ impl App {
                         let text = d.editor.text();
                         // A text of this size takes seconds to write each time.
                         let fits = text.len() <= session::MAX_BUFFER_CHARS;
-                        if fits && session::save_buffer(&dir, t.id, &text).is_ok() {
+                        if fits && session::save_buffer(dir, t.id, &text).is_ok() {
                             t.kept = Some(rev);
                         } else {
                             t.kept = None;
@@ -589,23 +728,29 @@ impl App {
                     }
                     e.has_buffer = t.kept.is_some();
                 } else if t.kept.take().is_some() {
-                    session::remove_buffer(&dir, t.id);
+                    session::remove_buffer(dir, t.id);
                 }
             }
             tabs.push(e);
         }
         let s = Session { active_tab: active, next_buf_id: self.next_id, tabs };
-        session::save_manifest(&dir, &s).is_ok() && ok
+        session::save_manifest(dir, &s).is_ok() && ok
     }
 
     pub(crate) fn restore_session(&mut self) {
         let Some(dir) = self.session.clone().filter(|_| self.settings.restore) else { return };
         let Some(s) = session::load_manifest(&dir) else { return };
+        self.read_tabs(&dir, &s);
+        let keep: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        session::cleanup_orphans(&dir, &keep);
+    }
+
+    fn read_tabs(&mut self, dir: &Path, s: &Session) {
         self.next_id = s.next_buf_id.max(1);
         let mut active = 0;
         for (i, e) in s.tabs.iter().enumerate() {
             let path = e.path.as_ref().map(PathBuf::from);
-            let kept = e.has_buffer.then(|| session::load_buffer(&dir, e.buf_id)).flatten();
+            let kept = e.has_buffer.then(|| session::load_buffer(dir, e.buf_id)).flatten();
             let enc = Encoding::from_index(e.encoding as u32).unwrap_or(Encoding::Utf8);
             let body = match (&kept, &path) {
                 (Some(t), _) => {
@@ -648,8 +793,6 @@ impl App {
         }
         self.current = active.min(self.tabs.len().saturating_sub(1));
         self.message_clear();
-        let keep: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
-        session::cleanup_orphans(&dir, &keep);
         self.configure_tabs();
     }
 
@@ -709,6 +852,7 @@ impl App {
             }
             changed = d.editor.frame(ui, left, LABEL);
         }
+        let menu = d.show != Show::Full && ui.input.right && ui.mouse_in(left);
         let mut event = None;
         if let Some(p) = right {
             let rev = d.editor.revision();
@@ -754,6 +898,61 @@ impl App {
             ui.out.again = true;
         }
         self.view_event(event, ui);
+        if menu {
+            self.text_menu(ui);
+        }
+    }
+
+    /// The right-click menu of the text.
+    fn text_menu(&mut self, ui: &mut Ui) {
+        use crate::commands::Command::*;
+        let Some(d) = self.tab().text() else { return };
+        let (none, fixed) = (d.editor.selection().is_empty(), d.read_only);
+        let item = |c: crate::commands::Command, disabled, separate| (MenuItem { disabled, separate, ..MenuItem::new(c.label(), self.keys.text(c)) }, Act::Run(c));
+        let items = vec![
+            item(Undo, fixed, false),
+            item(Cut, none || fixed, true),
+            item(Copy, none, false),
+            item(Paste, fixed, false),
+            item(Delete, none || fixed, false),
+            item(SelectAll, false, true),
+            item(Find, false, false),
+        ];
+        self.menu("Text", ui.input.mouse, items);
+        ui.out.again = true;
+    }
+
+    /// For the status bar: "12 words", or "3 of 12 words" while some are selected. Not for code.
+    pub(crate) fn words(&mut self, ui: &mut Ui) -> Option<String> {
+        const DELAY: Duration = Duration::from_millis(300);
+        let now = self.now;
+        if self.tab().is_code() {
+            return None;
+        }
+        let d = self.text_mut()?;
+        if d.editor.length() > WORDS_MAX {
+            return None;
+        }
+        let rev = d.editor.revision();
+        let w = &mut d.words;
+        if w.rev != Some(rev) {
+            // Typing goes first: the number follows in the next pause.
+            let due = *w.due.get_or_insert(now + DELAY);
+            if w.rev.is_none() || now >= due {
+                *w = Words { rev: Some(rev), all: count_words(&d.editor.slice(0..d.editor.length())), ..Words::default() };
+            } else {
+                ui.wake_in(due - now);
+            }
+        }
+        let sel = d.editor.selection();
+        if w.sel.0 != sel {
+            w.sel = (sel.clone(), count_words(&d.editor.slice(sel)));
+        }
+        Some(match (w.sel.1, w.all) {
+            (0, 1) => "1 word".into(),
+            (0, n) => format!("{n} words"),
+            (s, n) => format!("{s} of {n} words"),
+        })
     }
 
     pub(crate) fn gate(&mut self, ui: &mut Ui, r: Rect) {

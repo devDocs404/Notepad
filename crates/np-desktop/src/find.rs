@@ -6,6 +6,9 @@ use np_editor::{Found, Query};
 use suite_ui::accesskit::Role;
 use suite_ui::{space, Icon, Key, Look, Mods, Rect, Ui, SMALL};
 
+const NARROW: f32 = 520.0;
+const NARROW_REPLACE: f32 = 340.0;
+
 #[derive(Default)]
 pub struct FindBar {
     pub open: bool,
@@ -59,6 +62,12 @@ impl App {
         };
     }
 
+    /// How high it is in this width: in a narrow window the options go below the field.
+    pub(crate) fn find_height(&self, w: f32) -> f32 {
+        let rows = 1 + (w < NARROW) as u32 + self.find.replace as u32 * (1 + (w < NARROW_REPLACE) as u32);
+        rows as f32 * 40.0
+    }
+
     pub(crate) fn find_bar(&mut self, ui: &mut Ui, r: Rect) {
         let c = ui.theme.colors;
         ui.begin("find", Role::Search, "Find", r);
@@ -67,12 +76,13 @@ impl App {
         let mut rows = r;
         let line = |rows: &mut Rect| rows.take_top(40.0).inset(space::S8, 5.0);
         let mut a = line(&mut rows);
-        if ui.icon_button(a.take_right(30.0), Icon::Close, "Close find", false) {
+        if ui.icon_button(a.take_right(30.0), Icon::Close, "Close find (Escape)", false) {
             self.find.open = false;
             self.focus_text = true;
             ui.out.again = true;
         }
-        let field = (a.w - 330.0).clamp(120.0, 420.0);
+        let narrow = r.w < NARROW;
+        let field = if narrow { (a.w - 68.0).max(60.0) } else { (a.w - 330.0).clamp(120.0, 420.0) };
         let mut f = std::mem::take(&mut self.find);
         let old = f.query.clone();
         if std::mem::take(&mut f.focus) {
@@ -82,6 +92,10 @@ impl App {
         let in_find = ui.mem.focus == Some(id);
         let changed = ui.text_field(a.take_left(field), "Find", "Find", &mut f.query.text);
         a.take_left(space::S4);
+        let arrows = narrow.then(|| (a.take_left(30.0), a.take_left(30.0)));
+        if narrow {
+            a = line(&mut rows);
+        }
         for (label, text, on) in [("Match case", "Aa", &mut f.query.case), ("Whole word", "W", &mut f.query.word), ("Regular expression", ".*", &mut f.query.regex)] {
             let b = a.take_left(30.0);
             if toggle(ui, b, label, text, *on) {
@@ -91,8 +105,9 @@ impl App {
             }
             a.take_left(2.0);
         }
-        let prev = ui.icon_button(a.take_left(30.0), Icon::Up, "Previous result", false);
-        let next = ui.icon_button(a.take_left(30.0), Icon::Down, "Next result", false);
+        let (up, down) = arrows.unwrap_or_else(|| (a.take_left(30.0), a.take_left(30.0)));
+        let prev = ui.icon_button(up, Icon::Up, "Previous result (Shift+Enter)", false);
+        let next = ui.icon_button(down, Icon::Down, "Next result (Enter)", false);
         a.take_left(space::S8);
         let options = f.query != old;
         self.find = f;
@@ -136,8 +151,14 @@ impl App {
             let mut with = std::mem::take(&mut self.find.with);
             let id = ui.field_id("Replace with");
             let here = ui.mem.focus == Some(id);
-            ui.text_field(b.take_left(field), "Replace with", "Replace with", &mut with);
-            b.take_left(space::S4);
+            let below = r.w < NARROW_REPLACE;
+            let w = if below { b.w } else if narrow { b.w - 184.0 } else { field };
+            ui.text_field(b.take_left(w), "Replace with", "Replace with", &mut with);
+            if below {
+                b = line(&mut rows);
+            } else {
+                b.take_left(space::S4);
+            }
             let one = ui.button(b.take_left(80.0), "Replace", Look::Normal) || here && ui.take_key(Key::Enter, Mods::default());
             b.take_left(space::S4);
             let all = ui.button(b.take_left(96.0), "Replace all", Look::Normal);
@@ -168,6 +189,7 @@ fn toggle(ui: &mut Ui, r: Rect, label: &str, text: &str, on: bool) -> bool {
         ui.frame(r, ui.radius(), c.accent);
     }
     ui.text(r, text, SMALL, if on { c.accent_text } else { c.text_2 }, 0.5);
+    ui.tip(r, label);
     ui.node(id, Role::Button, label, r, |n| {
         n.add_action(Action::Click);
         n.set_toggled(if on { Toggled::True } else { Toggled::False });

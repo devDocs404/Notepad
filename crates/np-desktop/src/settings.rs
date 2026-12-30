@@ -28,6 +28,8 @@ pub struct Settings {
     pub line_height: f64,
     pub ligatures: bool,
     pub wrap: bool,
+    /// The same for code, where a line is a line.
+    pub wrap_code: bool,
     pub line_numbers: bool,
     pub syntax: bool,
     pub format_json: bool,
@@ -56,7 +58,8 @@ impl Default for Settings {
             size: 11.0,
             line_height: 1.4,
             ligatures: true,
-            wrap: false,
+            wrap: true,
+            wrap_code: false,
             line_numbers: true,
             syntax: true,
             format_json: true,
@@ -77,7 +80,8 @@ pub enum Kind {
     Font(fn(&mut Settings) -> &mut String),
     /// A theme.
     Theme(fn(&mut Settings) -> &mut String),
-    Text(fn(&mut Settings) -> &mut String, &'static str),
+    /// `#rrggbb`, or empty for the theme's own.
+    Color(fn(&mut Settings) -> &mut String),
     Number(fn(&mut Settings) -> &mut f64, f64, f64),
 }
 
@@ -100,6 +104,7 @@ const FILES: &str = "Files";
 
 pub const ITEMS: &[Item] = &[
     item("", "word_wrap", TEXT, "Word wrap", Kind::Switch(|s| &mut s.wrap)),
+    item("", "word_wrap_code", TEXT, "Word wrap in code files", Kind::Switch(|s| &mut s.wrap_code)),
     item("", "line_numbers", TEXT, "Line numbers", Kind::Switch(|s| &mut s.line_numbers)),
     item("", "syntax_colors", TEXT, "Color the code", Kind::Switch(|s| &mut s.syntax)),
     item("font", "face", TEXT, "Font", Kind::Font(|s| &mut s.face)),
@@ -109,7 +114,7 @@ pub const ITEMS: &[Item] = &[
     item("appearance", "mode", LOOK, "Light or dark", Kind::Choice(&[("system", "Same as the system"), ("light", "Light"), ("dark", "Dark")], |s| &mut s.mode)),
     item("appearance", "dark_theme", LOOK, "Dark theme", Kind::Theme(|s| &mut s.dark_theme)),
     item("appearance", "light_theme", LOOK, "Light theme", Kind::Theme(|s| &mut s.light_theme)),
-    item("appearance", "accent", LOOK, "Accent color", Kind::Text(|s| &mut s.accent, "#rrggbb, or empty")),
+    item("appearance", "accent", LOOK, "Accent color", Kind::Color(|s| &mut s.accent)),
     item("appearance", "suite_theme", LOOK, "Use the theme shared with the other apps", Kind::Switch(|s| &mut s.suite_theme)),
     item("appearance", "ui_font", LOOK, "Font of menus and tabs", Kind::Font(|s| &mut s.ui_font)),
     item("appearance", "density", LOOK, "Rows in lists and menus", Kind::Choice(&[("compact", "Compact"), ("normal", "Normal"), ("roomy", "Roomy")], |s| &mut s.density)),
@@ -128,7 +133,7 @@ impl Item {
     fn get(&self, s: &mut Settings) -> Value {
         match self.kind {
             Kind::Switch(f) => Value::Bool(*f(s)),
-            Kind::Choice(_, f) | Kind::Font(f) | Kind::Theme(f) | Kind::Text(f, _) => Value::Str(f(s).clone()),
+            Kind::Choice(_, f) | Kind::Font(f) | Kind::Theme(f) | Kind::Color(f) => Value::Str(f(s).clone()),
             Kind::Number(f, ..) if f(s).fract() == 0.0 => Value::Int(*f(s) as i64),
             Kind::Number(f, ..) => Value::Float(*f(s)),
         }
@@ -140,7 +145,7 @@ impl Item {
             (Kind::Switch(f), Value::Bool(b)) => *f(s) = *b,
             (Kind::Choice(all, f), Value::Str(v)) if all.iter().any(|c| c.0 == v) => *f(s) = v.clone(),
             (Kind::Font(f) | Kind::Theme(f), Value::Str(v)) if !v.is_empty() => *f(s) = v.clone(),
-            (Kind::Text(f, _), Value::Str(v)) => *f(s) = v.clone(),
+            (Kind::Color(f), Value::Str(v)) => *f(s) = v.clone(),
             (Kind::Number(f, lo, hi), Value::Int(n)) if (lo..=hi).contains(&(*n as f64)) => *f(s) = *n as f64,
             (Kind::Number(f, lo, hi), Value::Float(n)) if (lo..=hi).contains(n) => *f(s) = *n,
             _ => {}

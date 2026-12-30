@@ -3,6 +3,8 @@
 use crate::app::{Act, App, Prompt};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::time::{Duration, Instant, SystemTime};
 use suite_ui::accesskit::Role;
 use suite_ui::{space, Icon, ListEvent, ListRow, MenuItem, Rect, Ui, SMALL};
 
@@ -26,6 +28,14 @@ pub struct Folder {
     selected: Option<PathBuf>,
     /// Bring this file into view in the next frame.
     show: bool,
+    /// Its menu is open.
+    menu: Option<PathBuf>,
+    /// The open folders and when they changed last, to notice new files.
+    stamps: Vec<(PathBuf, Option<SystemTime>)>,
+    look_at: Option<Instant>,
+    looking: Option<Receiver<bool>>,
+    /// How long the last reading took: a slow folder is read less often.
+    took: Duration,
     pub hide_unsupported: bool,
 }
 
@@ -45,6 +55,10 @@ fn hidden(e: &std::fs::DirEntry) -> bool {
     e.file_name().to_string_lossy().starts_with('.')
 }
 
+fn changed_at(dir: &Path) -> Option<SystemTime> {
+    std::fs::metadata(dir).and_then(|m| m.modified()).ok()
+}
+
 impl Folder {
     pub fn root(&self) -> Option<&Path> {
         self.root.as_deref()
@@ -59,13 +73,45 @@ impl Folder {
     }
 
     pub fn refresh(&mut self, all: bool) {
+        let start = Instant::now();
         self.rows.clear();
+        self.stamps.clear();
         if let Some(root) = self.root.clone() {
             self.read(&root, 0, all);
         }
+        self.took = start.elapsed();
+    }
+
+    /// Looks now and then whether files came or went, on another thread: a network folder can be slow.
+    /// Returns when to call it again.
+    fn watch(&mut self, now: Instant, all: bool) -> Instant {
+        const EVERY: Duration = Duration::from_secs(2);
+        const ANSWER: Duration = Duration::from_millis(150);
+        if let Some(rx) = &self.looking {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => return now + ANSWER,
+                r => {
+                    self.looking = None;
+                    if r == Ok(true) {
+                        self.refresh(all);
+                    }
+                    self.look_at = None;
+                }
+            }
+        }
+        let at = *self.look_at.get_or_insert(now + EVERY.max(self.took * 50));
+        if now < at {
+            return at;
+        }
+        let (tx, rx) = channel();
+        let stamps = self.stamps.clone();
+        std::thread::spawn(move || tx.send(stamps.iter().any(|(d, t)| changed_at(d) != *t)));
+        self.looking = Some(rx);
+        now + ANSWER
     }
 
     fn read(&mut self, dir: &Path, depth: u32, all: bool) {
+        self.stamps.push((dir.into(), changed_at(dir)));
         let mut found: Vec<Entry> = std::fs::read_dir(dir)
             .into_iter()
             .flatten()
@@ -94,7 +140,8 @@ impl Folder {
         for d in file.ancestors().skip(1).take_while(|d| *d != root) {
             new |= self.open.insert(d.into());
         }
-        if new {
+        // A file that was just made is not in the list yet.
+        if new || !self.rows.iter().any(|e| e.path == file) {
             self.refresh(all);
         }
         self.selected = Some(file.into());
@@ -138,6 +185,11 @@ impl App {
     pub(crate) fn folder_pane(&mut self, ui: &mut Ui, r: Rect) {
         let c = ui.theme.colors;
         let Some(root) = self.folder.root.clone() else { return };
+        let next = self.folder.watch(self.now, self.settings.show_hidden);
+        ui.wake_in(next.saturating_duration_since(self.now));
+        if !self.asking() {
+            self.folder.menu = None;
+        }
         ui.fill(r, 0.0, c.bg);
         ui.begin("folder", Role::Navigation, "Folder pane", r);
         let mut list = r;
@@ -151,30 +203,36 @@ impl App {
         if ui.icon_button(more, Icon::More, "Folder menu", false) {
             target = Some((root.clone(), true, at));
         }
+        let list_id = ui.id(("list", "Files"));
+        if ui.mem.focus != Some(list_id) {
+            // The arrow keys can go elsewhere; without them it is always the open file.
+            self.folder.selected = self.tab().path.clone();
+        }
         let f = &self.folder;
         let selected = f.selected.as_ref().and_then(|s| f.rows.iter().position(|e| e.path == *s));
         if std::mem::take(&mut self.folder.show) {
             if let Some(i) = selected {
-                let id = ui.id(("list", "Files"));
                 let h = ui.mem.row_height();
-                ui.scroll_to(id, i as f32 * h, h, list.h);
+                ui.scroll_to(list_id, i as f32 * h, h, list.h);
             }
         }
         let f = &self.folder;
         let event = ui.list(list, "Files", f.rows.len(), selected, false, |i| {
             let e = &f.rows[i];
             let open = f.open.contains(&e.path);
-            ListRow { icon: Some(if !e.dir { Icon::File } else if open { Icon::FolderOpen } else { Icon::Folder }), label: e.name.clone(), depth: e.depth, open: e.dir.then_some(open), dim: e.unsupported, ..ListRow::default() }
+            ListRow { icon: Some(if !e.dir { Icon::File } else if open { Icon::FolderOpen } else { Icon::Folder }), label: e.name.clone(), depth: e.depth, open: e.dir.then_some(open), dim: e.unsupported, marked: f.menu.as_ref() == Some(&e.path), ..ListRow::default() }
         });
         let all = self.settings.show_hidden;
         match event {
             Some(ListEvent::Select(i) | ListEvent::Open(i)) => {
                 let (path, dir) = (self.folder.rows[i].path.clone(), self.folder.rows[i].dir);
-                self.folder.selected = Some(path.clone());
                 // Arrow keys only move; a click or Enter opens.
                 let by_mouse = ui.input.released || ui.input.pressed || ui.input.action.is_some();
                 let enter = matches!(event, Some(ListEvent::Open(_))) && !by_mouse;
                 let click = matches!(event, Some(ListEvent::Select(_))) && by_mouse;
+                if !(dir && by_mouse) {
+                    self.folder.selected = Some(path.clone());
+                }
                 if dir && (click || enter) {
                     self.folder.toggle(&path, all);
                 } else if !dir && (click || enter) {
@@ -184,7 +242,7 @@ impl App {
             Some(ListEvent::Menu(i)) => {
                 let e = &self.folder.rows[i];
                 target = Some((e.path.clone(), e.dir, ui.input.mouse));
-                self.folder.selected = Some(e.path.clone());
+                self.folder.menu = Some(e.path.clone());
             }
             None => {}
         }

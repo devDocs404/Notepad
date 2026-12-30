@@ -1,6 +1,7 @@
 //! The window: hands events to the app and its pixels to the screen.
 
 use crate::app::{App, Host, WindowAct, NAME, REPO};
+use crate::files::TAKEN;
 use crate::takeover;
 use np_core::encoding::Encoding;
 use std::cell::RefCell;
@@ -31,6 +32,9 @@ const APP_ID: &str = "devDocs404.Notepad";
 
 /// Without it, a start goes to the window that is already open.
 const NEW_WINDOW: &str = "--new-window";
+/// With a new window: the folder of the tab that moves there, and where on the screen, in pixels.
+const TAB: &str = "--tab=";
+const AT: &str = "--at=";
 
 /// What comes in beside the window's own events.
 enum Event {
@@ -115,6 +119,30 @@ impl Host for System {
             }
         }
     }
+    fn move_out(&mut self, tab: &Path, at: Option<(f32, f32)>) -> bool {
+        let Ok(exe) = std::env::current_exe() else { return false };
+        let mut c = std::process::Command::new(exe);
+        let mut arg = std::ffi::OsString::from(TAB);
+        arg.push(tab);
+        c.arg(NEW_WINDOW).arg(arg);
+        if let Some((w, (x, y))) = System::window(self).zip(at) {
+            // Its tab comes under the mouse.
+            let k = w.scale_factor() as f32;
+            if let Ok(p) = w.inner_position() {
+                c.arg(format!("{AT}{},{}", p.x + ((x - 100.0) * k) as i32, p.y + ((y - 20.0) * k) as i32));
+            }
+        }
+        let Ok(mut child) = c.spawn() else { return false };
+        let start = Instant::now();
+        while !tab.join(TAKEN).exists() {
+            if start.elapsed() > Duration::from_secs(5) || child.try_wait().is_ok_and(|e| e.is_some()) {
+                // Without the list the new window can't take it any more. When it is gone, it just did.
+                return std::fs::rename(tab.join("session.bin"), tab.join("back")).is_err() && tab.join(TAKEN).exists();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
     fn open_files(&mut self, dir: Option<&Path>) -> Vec<PathBuf> {
         dialog::open(parent(&System::window(self)), dir, true)
     }
@@ -190,7 +218,8 @@ struct Shell {
     /// Which windows belong together: those with the same tabs folder.
     #[cfg(windows)]
     id: String,
-
+    /// Where the window opens, when a tab was dropped there.
+    at: Option<(i32, i32)>,
     shared: Rc<RefCell<Shared>>,
     proxy: EventLoopProxy<Event>,
     window: Option<(Arc<Window>, Surface, accesskit_winit::Adapter)>,
@@ -246,6 +275,10 @@ impl Shell {
             }
             input = Input { mouse: input.mouse, down: self.down, mods: self.mods, ..Input::default() };
         };
+        // The system moves the window itself, and takes the end of the click.
+        if self.mem.active.is_none() {
+            self.down = false;
+        }
         w.pre_present_notify();
         let _ = px.present();
         self.wake = out.wake;
@@ -403,6 +436,10 @@ impl ApplicationHandler<Event> for Shell {
             const ID: &str = "io.github.devdocs404.notepad";
             let look = winit::platform::wayland::WindowAttributesExtWayland::with_name(look, ID, "notepad");
             winit::platform::x11::WindowAttributesExtX11::with_name(look, ID, "notepad")
+        };
+        let look = match self.at {
+            Some((x, y)) => look.with_position(PhysicalPosition::new(x, y)),
+            None => look,
         };
         let w = Arc::new(el.create_window(look).expect("a window"));
         let adapter = accesskit_winit::Adapter::with_event_loop_proxy(el, &w, self.proxy.clone());
@@ -565,10 +602,6 @@ impl ApplicationHandler<Event> for Shell {
                     _ => return,
                 }
                 self.frame();
-                // The system moves the window itself, and takes the end of the click.
-                if down && self.mem.active.is_none() {
-                    self.down = false;
-                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 const STEP: f32 = 54.0;
@@ -604,6 +637,14 @@ pub fn run() {
     };
     let time = flag(&["--time"]);
     let new_window = flag(&[NEW_WINDOW]);
+    let mut value = |name: &str| args.iter().position(|a| a.starts_with(name)).map(|i| args.remove(i)[name.len()..].to_string());
+    let moved = value(TAB).map(PathBuf::from);
+    let at = value(AT).and_then(|v| v.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))));
+    let mut flag = |names: &[&str]| {
+        let n = args.len();
+        args.retain(|a| !names.iter().any(|f| a.eq_ignore_ascii_case(f)));
+        args.len() < n
+    };
     // The installers up to 0.17 started the classic app this way, without a window.
     if flag(&["/ImportNotepadPins", "/ImportNotepadRecent"]) {
         return;
@@ -631,7 +672,8 @@ pub fn run() {
     #[cfg(windows)]
     let id = session.to_string_lossy().to_lowercase();
     // One window keeps the session; the others ask before they lose text.
-    let take = || lock::take(&session.join("lock"));
+    // So does one that got a tab: the session's own tabs don't belong there.
+    let take = || lock::take(&session.join("lock")).filter(|_| moved.is_none());
     #[cfg(not(windows))]
     let (_, lock) = (new_window, take());
     #[cfg(windows)]
@@ -666,6 +708,12 @@ pub fn run() {
     let shared = Rc::new(RefCell::new(Shared::default()));
     let fonts = Fonts::new(&[SANS, MONO], suite_theme::font::SANS, suite_theme::font::MONO);
     let mut app = App::new(config, lock.is_some().then_some(session), fonts, true, Box::new(System(shared.clone())));
+    if let Some(dir) = &moved {
+        if !app.take_tab(dir) {
+            return;
+        }
+        app.state.maximized = false;
+    }
     if let Some(p) = problem {
         app.say(p);
     }
@@ -687,6 +735,7 @@ pub fn run() {
         app,
         #[cfg(windows)]
         id,
+        at,
         shared,
         proxy,
         window: None,

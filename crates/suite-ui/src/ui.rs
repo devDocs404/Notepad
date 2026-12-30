@@ -52,6 +52,8 @@ pub struct Memory {
     /// The focus came from the keyboard: show it.
     pub(crate) by_key: bool,
     texts: HashMap<TextKey, (Rc<Para>, u32)>,
+    /// The mouse is on something with this tip, since then. None: it was used, so it needs no tip.
+    tip: Option<(u64, Option<Instant>)>,
     run: u32,
 }
 
@@ -119,6 +121,9 @@ pub struct Ui<'a> {
     pub enabled: bool,
     clips: Vec<Rect>,
     parents: Vec<(Id, Node, Vec<Id>)>,
+    tip: Option<(Rect, String)>,
+    /// This event is a click, a key or the wheel.
+    used: bool,
 }
 
 impl<'a> Ui<'a> {
@@ -130,6 +135,7 @@ impl<'a> Ui<'a> {
             mem.active = None;
             mem.by_key = false;
         }
+        let used = input.pressed || input.right || input.key.is_some() || input.wheel != (0.0, 0.0);
         let order = std::mem::take(&mut mem.order);
         if input.key == Some(Key::Tab) && !input.mods.ctrl && !input.mods.alt && mem.focus.is_none_or(|f| order.contains(&f)) && !order.is_empty() {
             let at = mem.focus.and_then(|f| order.iter().position(|&o| o == f));
@@ -159,6 +165,8 @@ impl<'a> Ui<'a> {
             enabled: true,
             clips: vec![Rect::new(0.0, 0.0, size.0, size.1)],
             parents: vec![(ROOT, root, Vec::new())],
+            tip: None,
+            used,
         }
     }
 
@@ -167,6 +175,7 @@ impl<'a> Ui<'a> {
         while self.parents.len() > 1 {
             self.end();
         }
+        self.draw_tip();
         let (id, mut node, children) = self.parents.pop().expect("root");
         node.set_children(children);
         self.out.tree.push((id, node));
@@ -179,6 +188,56 @@ impl<'a> Ui<'a> {
             self.mem.texts.retain(|_, t| t.1 == run);
         }
         self.out
+    }
+
+    // ------------------------------------------------------------ tips
+
+    /// What `r` is, shown when the mouse rests on it. The last call for a place counts.
+    pub fn tip(&mut self, r: Rect, text: &str) {
+        if !text.is_empty() && self.mouse_in(r) && self.mem.active.is_none() {
+            self.tip = Some((r, text.into()));
+        }
+    }
+
+    fn draw_tip(&mut self) {
+        const REST: Duration = Duration::from_millis(500);
+        let Some((r, text)) = self.tip.take() else {
+            // While the button is held it stays the same thing, now without a tip.
+            let held = self.mem.active.is_some();
+            self.mem.tip = self.mem.tip.filter(|_| held).map(|t| (t.0, None));
+            return;
+        };
+        let mut h = DefaultHasher::new();
+        (&text, r.x.to_bits(), r.y.to_bits()).hash(&mut h);
+        let key = h.finish();
+        let now = self.input.now;
+        let since = match self.mem.tip {
+            Some((k, since)) if k == key => since.filter(|_| !self.used),
+            _ => (!self.used).then_some(now),
+        };
+        self.mem.tip = Some((key, since));
+        let Some(since) = since else { return };
+        if now < since + REST {
+            return self.wake_in(since + REST - now);
+        }
+        let style = Style::new(Face::Sans, suite_tokens::text_size::XS);
+        let most = (self.size.0 - 32.0).clamp(40.0, 560.0);
+        let (w, h) = self.measure(&text, style, Some(most));
+        let (w, h) = (w + 16.0, h + 10.0);
+        // Under a small thing, in its middle; along a wide one, at the mouse.
+        let mid = if r.w > 120.0 { self.input.mouse.0 + w / 2.0 } else { r.x + r.w / 2.0 };
+        let x = (mid - w / 2.0).min(self.size.0 - w - 4.0).max(4.0);
+        let below = r.bottom().max(self.input.mouse.1 + 12.0) + 4.0;
+        let y = if below + h + 4.0 > self.size.1 { r.y - h - 4.0 } else { below };
+        let b = Rect::new(x, y, w, h);
+        self.canvas.shadow(b.scaled(self.scale), 6.0 * self.scale, 8.0 * self.scale, 40);
+        let c = self.theme.colors;
+        self.fill(b, 6.0, c.surface);
+        self.frame(b, 6.0, c.border_strong);
+        let p = self.shape(&text, style, Some(most));
+        self.para(&p, b.x + 8.0, b.y + 5.0, c.text);
+        let id = self.id("tip");
+        self.node(id, Role::Tooltip, &text, b, |_| {});
     }
 
     // ------------------------------------------------------------ ids and tree
@@ -401,6 +460,22 @@ impl<'a> Ui<'a> {
             }
             y += r.height;
         }
+    }
+
+    /// The end of `text` that fits in `w`, after a "…": of a path that is the part that matters.
+    pub fn text_end(&mut self, text: &str, style: Style, w: f32) -> String {
+        let p = self.shape(text, style, None);
+        let (all, room) = (p.size().0 / self.scale, w - style.size);
+        if all.ceil() <= w {
+            return text.into();
+        }
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let (mut at, _) = p.hit(0, (all - room.max(0.0)) * self.scale);
+        // Whole folder names, when one starts soon.
+        if let Some(i) = units[at..].iter().take(24).position(|&u| u == b'/' as u16 || u == b'\\' as u16) {
+            at += i;
+        }
+        format!("…{}", String::from_utf16_lossy(&units[at..]))
     }
 
     /// One line of text, in the middle of the height of `r`. `align`: 0 left, 0.5 middle, 1 right.

@@ -1,62 +1,78 @@
-//! The Settings tab: every setting and every key, with a search.
+//! The Settings tab: every setting and every key, on four pages, with a search over all of them.
 
-use crate::app::{Act, App, Search};
+use crate::app::{Act, App, Prompt, Search};
 use crate::commands::{Command, Keymap, Shortcut, ALL};
 use crate::settings::{Kind, ITEMS};
 use np_core::session::write_atomic;
 use suite_ui::accesskit::Role;
-use suite_ui::{space, Key, Look, MenuItem, Mods, Rect, Ui, BODY, SMALL};
+use suite_theme::{App as Suite, Theme};
+use suite_ui::accesskit::{Action, Toggled};
+use suite_ui::{space, Icon, Key, Look, MenuItem, Mods, Rect, Ui, BODY, SMALL};
 
 const ROW: f32 = 44.0;
 const SEARCH: &str = "Search settings";
+const KEYS: &str = "Shortcuts";
+/// The pages: the groups of `ITEMS` and the keys.
+const PAGES: [&str; 4] = ["Appearance", "Text", "Files", KEYS];
+const SIDE: f32 = 148.0;
 
 enum Line {
     Heading(&'static str),
     Setting(usize),
     Keys(Command),
-    Buttons,
+    Buttons(&'static [Command]),
+}
+
+/// For what has no row of its own.
+fn buttons(page: &str) -> &'static [Command] {
+    match page {
+        "Appearance" => &[Command::NewTheme, Command::ThemesFolder],
+        "Files" => &[Command::SettingsFile],
+        KEYS => &[Command::KeysFile],
+        _ => &[],
+    }
 }
 
 pub fn frame(app: &mut App, ui: &mut Ui, r: Rect) {
     let c = ui.theme.colors;
-    let mut area = r.inset(((r.w - 680.0) / 2.0).max(space::S16), 0.0);
+    let mut area = r.inset(((r.w - 820.0) / 2.0).max(space::S16), 0.0);
     area.take_top(space::S16);
     let mut q = std::mem::take(&mut app.settings_query);
-    ui.text_field(area.take_top(32.0).inset(0.0, 0.0), SEARCH, SEARCH, &mut q);
-    area.take_top(space::S8);
+    ui.text_field(area.take_top(32.0), SEARCH, SEARCH, &mut q);
+    area.take_top(space::S12);
     let low = q.trim().to_lowercase();
     app.settings_query = q;
-    let has = |s: &str| low.is_empty() || s.to_lowercase().contains(&low);
+    let has = |s: &str| s.to_lowercase().contains(&low);
+    pages(app, ui, &mut area, low.is_empty());
 
     let mut lines = Vec::new();
-    let mut group = "";
-    // Appearance first: it is what people look for most.
-    let mut order: Vec<usize> = (0..ITEMS.len()).collect();
-    order.sort_by_key(|&i| ["Appearance", "Text", "Files"].iter().position(|g| *g == ITEMS[i].group));
-    for i in order {
-        if has(ITEMS[i].label) || has(ITEMS[i].group) {
-            if ITEMS[i].group != group {
-                group = ITEMS[i].group;
-                lines.push(Line::Heading(group));
+    // A search looks on all pages.
+    let shown = if low.is_empty() { &PAGES[app.settings_page..=app.settings_page] } else { &PAGES[..] };
+    for page in shown {
+        let all = low.is_empty() || has(page);
+        let mut found: Vec<Line> = if *page == KEYS {
+            ALL.iter().filter(|k| all || has(k.label()) || has(&app.keys.text(**k))).map(|k| Line::Keys(*k)).collect()
+        } else {
+            (0..ITEMS.len()).filter(|&i| ITEMS[i].group == *page && (all || has(ITEMS[i].label))).map(Line::Setting).collect()
+        };
+        if low.is_empty() {
+            let b = buttons(page);
+            if !b.is_empty() {
+                // Above the long list of keys, below the few settings.
+                found.insert(if *page == KEYS { 0 } else { found.len() }, Line::Buttons(b));
             }
-            lines.push(Line::Setting(i));
+        } else if !found.is_empty() {
+            lines.push(Line::Heading(page));
         }
-    }
-    if low.is_empty() {
-        lines.push(Line::Buttons);
-    }
-    let keys: Vec<Command> = ALL.iter().copied().filter(|k| has(k.label()) || has("Keyboard shortcuts") || (!low.is_empty() && app.keys.text(*k).to_lowercase().contains(&low))).collect();
-    if !keys.is_empty() {
-        lines.push(Line::Heading("Keyboard shortcuts"));
-        lines.extend(keys.into_iter().map(Line::Keys));
+        lines.extend(found);
     }
     if lines.is_empty() {
-        ui.label(area.take_top(ROW), "No setting has that name.", BODY, c.text_2);
+        ui.label(Rect { h: ROW, ..area }, "No setting has that name.", BODY, c.text_2);
     }
 
     capture(app, ui);
 
-    let id = ui.begin("settings", Role::Group, "Settings", area);
+    let id = ui.begin(("settings", if low.is_empty() { app.settings_page } else { PAGES.len() }), Role::Group, "Settings", area);
     let whole = Rect { w: r.right() - area.x, ..area };
     let off = ui.scroll(id, whole, lines.len() as f32 * ROW + space::S24);
     ui.clip(area);
@@ -69,9 +85,9 @@ pub fn frame(app: &mut App, ui: &mut Ui, r: Rect) {
         match line {
             Line::Heading(h) => ui.label(Rect { y: b.y + 8.0, h: ROW - 8.0, ..b }, h, BODY.weight(600), c.text),
             Line::Setting(i) => setting(app, ui, *i, b),
-            Line::Buttons => {
+            Line::Buttons(all) => {
                 let mut row = b.inset(0.0, 6.0);
-                for k in [Command::NewTheme, Command::ThemesFolder, Command::SettingsFile, Command::KeysFile] {
+                for &k in *all {
                     let w = ui.measure(k.label(), BODY.weight(500), None).0 + space::S24;
                     if ui.button(row.take_left(w), k.label(), Look::Normal) {
                         doing = Some(Act::Run(k));
@@ -94,11 +110,96 @@ pub fn frame(app: &mut App, ui: &mut Ui, r: Rect) {
                 ui.label(row, k.label(), BODY, c.text);
             }
         }
-        if !matches!(line, Line::Heading(_) | Line::Buttons) {
+        if !matches!(line, Line::Heading(_) | Line::Buttons(_)) {
             ui.fill(Rect::new(b.x, b.bottom() - 1.0, b.w, 1.0), 0.0, c.border);
         }
     }
     ui.unclip();
+    ui.end();
+    if let Some(a) = doing {
+        app.act(a, ui);
+    }
+}
+
+/// The names of the pages, beside the settings or above them in a narrow window.
+fn pages(app: &mut App, ui: &mut Ui, area: &mut Rect, on_page: bool) {
+    let c = ui.theme.colors;
+    let beside = area.w >= 560.0;
+    let mut place = if beside { area.take_left(SIDE) } else { area.take_top(36.0) };
+    if beside {
+        area.take_left(space::S24);
+    } else {
+        area.take_top(space::S8);
+    }
+    let w = place.w / PAGES.len() as f32;
+    ui.begin("pages", Role::Group, "Pages", place);
+    for (i, name) in PAGES.iter().enumerate() {
+        let b = if beside { place.take_top(34.0).inset(0.0, 1.0) } else { place.take_left(w).inset(1.0, 2.0) };
+        let id = ui.id(i);
+        let a = ui.interact(id, b, true);
+        let on = on_page && app.settings_page == i;
+        if on || a.hovered || a.focused {
+            ui.fill(b, ui.radius(), if on { c.selection } else { c.surface_2 });
+        }
+        let style = BODY.weight(if on { 600 } else { 400 });
+        ui.text(b.inset(if beside { space::S12 } else { 2.0 }, 0.0), name, style, if on { c.text } else { c.text_2 }, if beside { 0.0 } else { 0.5 });
+        ui.node(id, Role::Button, name, b, |n| {
+            n.add_action(Action::Click);
+            n.set_toggled(if on { Toggled::True } else { Toggled::False });
+        });
+        if a.clicked {
+            app.settings_page = i;
+            app.settings_query.clear();
+            app.capture = None;
+        }
+    }
+    ui.end();
+}
+
+/// Colors to click: the theme's own, those of the suite's apps, and one that the user typed.
+fn colors(app: &mut App, ui: &mut Ui, i: usize, label: &str, now: &str, r: Rect) {
+    const NAMES: [(Suite, &str); 6] = [(Suite::Notepad, "Amber"), (Suite::Clip, "Red"), (Suite::Forma, "Purple"), (Suite::Pandora, "Blue"), (Suite::Calculator, "Teal"), (Suite::Shelf, "Green")];
+    let c = ui.theme.colors;
+    let mode = ui.theme.mode;
+    let chosen = suite_theme::parse_hex(now);
+    let mut all: Vec<(Option<u32>, String)> = vec![(None, "The theme's own color".into())];
+    all.extend(NAMES.map(|(a, n)| (Some(Theme::builtin(a, mode).colors.accent), n.into())));
+    if chosen.is_some() && !all.iter().any(|s| s.0 == chosen) {
+        all.push((chosen, "Your own color".into()));
+    }
+    ui.begin("colors", Role::Group, label, r);
+    let mut row = r;
+    let more = row.take_right(28.0);
+    let mut doing = None;
+    if ui.icon_button(more.center(28.0, 28.0), Icon::Plus, "Another color...", false) {
+        doing = Some(Act::Ask(Prompt::Color(i)));
+    }
+    let mut row = row.take_right(all.len() as f32 * 28.0);
+    for (color, name) in &all {
+        let b = row.take_left(28.0).center(28.0, 28.0);
+        let id = ui.id(name);
+        let a = ui.interact(id, b, true);
+        let on = *color == chosen;
+        let dot = b.center(18.0, 18.0);
+        match color {
+            Some(v) => ui.fill(dot, 9.0, *v),
+            None => {
+                ui.frame(dot, 9.0, c.border_strong);
+                ui.text(dot, "A", SMALL.weight(600), c.text_2, 0.5);
+            }
+        }
+        if on || a.hovered || a.focused {
+            ui.frame(b.center(24.0, 24.0), 12.0, if on { c.text } else { c.border_strong });
+        }
+        ui.node(id, Role::RadioButton, name, b, |n| {
+            n.add_action(Action::Click);
+            n.set_toggled(if on { Toggled::True } else { Toggled::False });
+        });
+        ui.tip(b, name);
+        if a.clicked {
+            doing = Some(Act::Set(i, color.map_or(String::new(), |v| format!("#{v:06X}"))));
+        }
+    }
     ui.end();
     if let Some(a) = doing {
         app.act(a, ui);
@@ -149,7 +250,7 @@ fn setting(app: &mut App, ui: &mut Ui, i: usize, b: Rect) {
         }
         return;
     }
-    let right = row.take_right(220.0);
+    let right = row.take_right(if matches!(item.kind, Kind::Color(_)) { 256.0_f32.min(b.w * 0.75) } else { 220.0_f32.min(b.w * 0.6) });
     ui.text(row, item.label, BODY, c.text, 0.0);
     match item.kind {
         Kind::Switch(_) => {}
@@ -177,14 +278,9 @@ fn setting(app: &mut App, ui: &mut Ui, i: usize, b: Rect) {
                 app.palette(Search::Theme(i), ui);
             }
         }
-        Kind::Text(f, hint) => {
-            let mut v = app.settings_draft.take().unwrap_or_else(|| f(&mut s).clone());
-            ui.text_field(right, item.label, hint, &mut v);
-            if v.is_empty() || suite_theme::parse_hex(&v).is_some() {
-                app.change(|t| *f(t) = v);
-            } else {
-                app.settings_draft = Some(v);
-            }
+        Kind::Color(f) => {
+            let now = f(&mut s).clone();
+            colors(app, ui, i, item.label, &now, right);
         }
         Kind::Number(f, lo, hi) => {
             let v = *f(&mut s);

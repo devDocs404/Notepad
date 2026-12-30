@@ -23,6 +23,9 @@ struct Log {
     open: Vec<PathBuf>,
     save: Option<PathBuf>,
     said: Vec<String>,
+    /// A copy of the moved tab goes here; without it no window opens.
+    moved: Option<PathBuf>,
+    at: Option<(f32, f32)>,
 }
 
 struct Fake(Rc<RefCell<Log>>);
@@ -30,6 +33,16 @@ struct Fake(Rc<RefCell<Log>>);
 impl Host for Fake {
     fn window(&mut self, act: WindowAct) {
         self.0.borrow_mut().acts.push(act);
+    }
+    fn move_out(&mut self, tab: &Path, at: Option<(f32, f32)>) -> bool {
+        let mut log = self.0.borrow_mut();
+        log.at = at;
+        let Some(to) = &log.moved else { return false };
+        std::fs::create_dir_all(to).unwrap();
+        for f in std::fs::read_dir(tab).unwrap().flatten() {
+            std::fs::copy(f.path(), to.join(f.file_name())).unwrap();
+        }
+        true
     }
     fn open_files(&mut self, _: Option<&Path>) -> Vec<PathBuf> {
         std::mem::take(&mut self.0.borrow_mut().open)
@@ -114,6 +127,13 @@ impl Test {
         String::from_utf16_lossy(&self.h.app.tab().text().expect("a text tab").editor.text())
     }
 
+    /// The middle of a tab: its file can be in the folder pane too.
+    fn tab_at(&self, name: &str) -> (f32, f32) {
+        let n = self.h.out.tree.iter().find(|n| n.1.role() == Role::Tab && n.1.label() == Some(name)).expect(name);
+        let b = n.1.bounds().unwrap();
+        (((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+    }
+
     /// Runs a command from the palette.
     fn command(&mut self, c: Command) {
         self.keys("Mod+Shift+P");
@@ -169,7 +189,7 @@ fn unsaved_text_comes_back_and_a_closed_tab_asks() {
     t.h.click("Untitled");
     assert_eq!(t.text(), "draft");
     t.keys("Mod+W");
-    assert!(t.h.has("Do you want to save changes to Untitled?"));
+    assert!(t.h.has("Save changes to Untitled?"));
     t.h.click("Cancel");
     assert_eq!(t.h.app.tabs.len(), 2);
     t.keys("Mod+W");
@@ -233,8 +253,8 @@ fn menus_palette_and_changed_keys_run_commands() {
     t.h.click("Menu");
     t.h.click("View");
     t.h.click("Word wrap");
-    assert!(t.h.app.settings.wrap);
-    assert!(std::fs::read_to_string(t.dir.join("config/settings.toml")).unwrap().contains("word_wrap = true"));
+    assert!(!t.h.app.settings.wrap);
+    assert!(std::fs::read_to_string(t.dir.join("config/settings.toml")).unwrap().contains("word_wrap = false"));
     t.command(Command::MenuBar);
     t.h.click("Edit");
     assert!(t.h.has("Undo"));
@@ -447,6 +467,249 @@ fn a_session_that_cannot_be_read_is_tried_again() {
     assert!(crate::takeover::tabs(&t.dir.join("none"), &to, false).unwrap());
 }
 
+#[test]
+fn a_right_click_in_the_text_opens_its_menu() {
+    let mut t = Test::new("textmenu");
+    let p = t.file("a.txt", "one two");
+    t.open(&p);
+    let at = (320.0, 52.0);
+    let right = |t: &mut Test| t.h.send(Input { mouse: at, right: true, ..Input::default() });
+    right(&mut t);
+    let off = |t: &Test, l: &str| t.h.find(l).unwrap().1.is_disabled();
+    assert!(off(&t, "Cut") && off(&t, "Copy") && !off(&t, "Paste"), "nothing is selected");
+    t.h.click("Select all");
+    right(&mut t);
+    assert!(!off(&t, "Copy"), "a right click on the selection keeps it");
+    t.h.click("Cut");
+    assert_eq!((t.text().as_str(), t.h.clip.0.as_deref()), ("", Some("one two")));
+    right(&mut t);
+    t.h.click("Paste");
+    t.h.type_text("!");
+    assert_eq!(t.text(), "one two!", "the text has the keyboard again");
+}
+
+#[test]
+fn a_closed_tab_comes_back_with_its_text() {
+    let mut t = Test::new("reopen");
+    let (a, b) = (t.file("a.txt", "a"), t.file("b.txt", "b"));
+    t.open(&a);
+    t.open(&b);
+    t.keys("Mod+N");
+    t.h.type_text("draft");
+    t.keys("Mod+W");
+    t.h.click("Don't save");
+    t.h.click_at(t.tab_at("a.txt"));
+    t.keys("Mod+W");
+    assert_eq!(t.h.labels(Role::Tab), ["b.txt"]);
+    t.keys("Mod+Shift+T");
+    assert_eq!(t.h.labels(Role::Tab), ["a.txt", "b.txt"], "in its old place");
+    assert_eq!(t.h.app.tab().title(), "a.txt");
+    t.keys("Mod+Shift+T");
+    assert_eq!((t.text().as_str(), t.h.app.tab().modified()), ("draft", true), "also what was not saved");
+    t.keys("Mod+W");
+    assert!(t.h.has("Save changes to Untitled?"), "and it asks again");
+    t.h.click("Cancel");
+    // An open file comes back only once.
+    t.h.click_at(t.tab_at("a.txt"));
+    t.keys("Mod+W");
+    t.open(&a);
+    t.keys("Mod+Shift+T");
+    assert_eq!(t.h.labels(Role::Tab).iter().filter(|l| *l == "a.txt").count(), 1);
+}
+
+#[test]
+fn the_folder_pane_marks_the_open_file_and_sees_new_ones() {
+    let mut t = Test::new("pane");
+    let p = t.file("a.txt", "a");
+    t.file("b.txt", "b");
+    t.open(&p);
+    let chosen = |t: &Test| t.h.out.tree.iter().filter(|n| n.1.role() == Role::ListBoxOption && n.1.is_selected() == Some(true)).filter_map(|n| n.1.label().map(str::to_string)).collect::<Vec<_>>();
+    assert_eq!(chosen(&t), ["a.txt"]);
+    let at = t.h.place("b.txt");
+    t.h.send(Input { mouse: at, right: true, ..Input::default() });
+    assert_eq!(chosen(&t), ["a.txt"], "a right click is not a choice");
+    t.h.key(Key::Escape, Mods::default());
+    // Another program makes a file.
+    t.file("c.txt", "c");
+    for _ in 0..500 {
+        t.h.now += Duration::from_millis(500);
+        t.h.idle();
+        if t.h.has("c.txt") {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    panic!("the new file never shows");
+}
+
+/// No two buttons or fields lie on each other, and none leaves the window.
+fn apart(t: &Test, what: &str) {
+    let (w, h) = t.h.size;
+    let boxes: Vec<_> = t.h.out.tree.iter().filter(|n| matches!(n.1.role(), Role::Button | Role::TextInput | Role::Tab) && !n.1.is_disabled()).map(|n| (n.1.label().unwrap_or("").to_string(), n.1.bounds().unwrap())).filter(|b| b.1.width() > 0.0).collect();
+    for (i, (name, a)) in boxes.iter().enumerate() {
+        assert!(a.x0 >= -0.5 && a.x1 <= w as f64 + 0.5 && a.y1 <= h as f64 + 0.5, "{what}: {name} is outside: {a:?}");
+        for (other, b) in &boxes[..i] {
+            let over = a.x0 + 0.5 < b.x1 && b.x0 + 0.5 < a.x1 && a.y0 + 0.5 < b.y1 && b.y0 + 0.5 < a.y1;
+            assert!(!over, "{what}: {name} is on {other}");
+        }
+    }
+}
+
+#[test]
+fn find_and_tabs_fit_in_a_small_window() {
+    let mut t = Test::new("small");
+    for i in 0..15 {
+        let p = t.file(&format!("a long file name {i}.txt"), "one two one");
+        t.open(&p);
+    }
+    let width = |t: &Test| t.h.out.tree.iter().filter(|n| n.1.role() == Role::Tab).map(|n| n.1.bounds().unwrap()).filter(|b| b.width() > 0.0).map(|b| b.width() as i32).max().unwrap();
+    assert!(width(&t) >= 120, "a name can be read");
+    // The button for all tabs finds one that is out of sight.
+    t.h.click("All open tabs");
+    t.h.type_text("name 3");
+    t.h.key(Key::Enter, Mods::default());
+    assert_eq!(t.h.app.tab().title(), "a long file name 3.txt");
+    t.keys("Mod+H");
+    t.h.type_text("one");
+    for w in [1000, 700, 520, 480, 360] {
+        t.h.size = (w, 500);
+        t.h.idle();
+        t.h.idle();
+        assert!(t.h.has("Replace all") && t.h.has("Next result (Enter)"));
+        apart(&t, &format!("{w} wide"));
+    }
+    t.h.click("Replace with");
+    t.h.type_text("1");
+    t.h.click("Replace all");
+    assert_eq!(t.text(), "1 two 1");
+}
+
+#[test]
+fn the_search_groups_its_results() {
+    let mut t = Test::new("groups");
+    let p = t.file("a.txt", "a");
+    t.open(&p);
+    t.keys("Mod+Shift+P");
+    assert!(t.h.has("Recent files") && t.h.has("Commands"));
+    let high = |t: &Test| t.h.find("Results").unwrap().1.bounds().unwrap().height();
+    let all = high(&t);
+    t.h.type_text("word wrap");
+    assert!(high(&t) < all / 2.0, "the box fits its rows");
+    // The heading is skipped: Enter runs the first result.
+    t.h.key(Key::Up, Mods::default());
+    t.h.key(Key::Enter, Mods::default());
+    assert!(!t.h.app.settings.wrap);
+    t.keys("Mod+Shift+P");
+    t.h.type_text("qqqq");
+    assert!(t.h.has("Nothing found."));
+    t.h.key(Key::Enter, Mods::default());
+    t.h.key(Key::Escape, Mods::default());
+    // From the button too the keyboard is in the search.
+    t.h.click("Search files and commands");
+    t.h.type_text("dark");
+    assert!(t.text() == "a" && !t.h.has("Recent files"));
+}
+
+#[test]
+fn a_button_says_what_it_does_when_the_mouse_rests() {
+    let mut t = Test::new("tips");
+    let p = t.file("a.txt", "a");
+    t.open(&p);
+    let tips = |t: &Test| t.h.labels(Role::Tooltip);
+    let rest = |t: &mut Test, at| {
+        t.h.mouse_move(at, false);
+        assert_eq!(tips(t), [""; 0], "not at once");
+        t.h.now += Duration::from_secs(1);
+        t.h.send(Input { mouse: at, ..Input::default() });
+    };
+    let at = t.h.place("New tab");
+    rest(&mut t, at);
+    assert!(tips(&t)[0].starts_with("New tab ("), "{:?}", tips(&t));
+    let at = t.tab_at("a.txt");
+    rest(&mut t, at);
+    assert_eq!(tips(&t), [p.to_string_lossy()]);
+    // A click means that the user knows it. The mouse has to leave first.
+    t.h.click_at(at);
+    t.h.now += Duration::from_secs(1);
+    t.h.send(Input { mouse: at, ..Input::default() });
+    assert_eq!(tips(&t), [""; 0]);
+}
+
+#[test]
+fn the_settings_have_pages_and_colors_to_click() {
+    let mut t = Test::new("pages");
+    t.keys("Mod+,");
+    assert!(t.h.has("Accent color") || t.h.has("Purple"));
+    assert!(!t.h.has("Word wrap in code files"));
+    t.h.click("Purple");
+    let purple = Theme::builtin(suite_theme::App::Forma, t.h.app.theme.mode).colors.accent;
+    assert_eq!(t.h.app.theme.colors.accent, purple);
+    t.h.click("The theme's own color");
+    assert_ne!(t.h.app.theme.colors.accent, purple);
+    t.h.click("Another color...");
+    t.h.type_text("#12");
+    t.h.click("Use it");
+    assert!(t.h.app.settings.accent.is_empty(), "not a color yet");
+    t.h.main_key('a');
+    t.h.type_text("#336699");
+    t.h.click("Use it");
+    assert_eq!(t.h.app.settings.accent, "#336699");
+    assert!(t.h.has("Your own color"));
+    for page in ["Text", "Files", "Shortcuts"] {
+        t.h.click(page);
+        for w in [1000, 480, 360] {
+            t.h.size = (w, 500);
+            t.h.idle();
+            t.h.idle();
+        }
+        t.h.size = (1000, 700);
+        t.h.idle();
+    }
+    assert!(t.h.has("Save all"));
+    // The search looks on every page.
+    t.h.click("Search settings");
+    t.h.type_text("code");
+    assert!(t.h.has("Word wrap in code files") && t.h.has("Color the code"));
+}
+
+#[test]
+fn text_wraps_and_counts_its_words_but_code_does_not() {
+    let mut t = Test::new("words");
+    let p = t.file("a.txt", "one two\n three 漢字");
+    t.open(&p);
+    let wraps = |t: &Test| t.h.app.tab().text().unwrap().editor.wrap();
+    assert!(wraps(&t));
+    assert!(t.h.has("5 words"));
+    t.keys("Shift+Right");
+    assert!(t.h.has("1 of 5 words"));
+    t.keys("End");
+    t.h.type_text(" x");
+    assert!(t.h.has("5 words"), "typing goes first");
+    t.h.now += Duration::from_secs(1);
+    t.h.idle();
+    assert!(t.h.has("6 words"));
+    let p = t.file("a.rs", "fn main() {}");
+    t.open(&p);
+    assert!(!wraps(&t) && !t.h.has("Words"));
+    t.keys("Alt+Z");
+    assert!(wraps(&t) && t.h.app.settings.wrap && t.h.app.settings.wrap_code, "each has its own switch");
+}
+
+#[test]
+fn the_encoding_menu_explains_itself() {
+    let mut t = Test::new("encoding");
+    let p = t.file("a.txt", "caf\u{e9}");
+    t.open(&p);
+    t.h.click("Encoding");
+    t.h.click("UTF-8 with BOM");
+    // The last one is the group that reads the file again; the text was not changed, so nothing is asked.
+    assert_eq!(t.h.app.tab().text().unwrap().encoding.label(), "UTF-8 with BOM");
+    t.h.click("Line ends");
+    t.h.click("Windows (CRLF)");
+    t.h.idle();
+    apart(&t, "status bar");
+}
+
 /// Alone in the environment variable: no other test reads it.
 #[cfg(windows)]
 #[test]
@@ -514,6 +777,91 @@ fn files_that_cannot_be_shown_stay_out_of_the_way() {
     assert_eq!(t.h.labels(Role::ListBoxOption), ["a.txt", "b.txt"]);
 }
 
+#[test]
+fn a_tab_moves_to_its_own_window_with_its_text() {
+    let mut t = Test::new("move");
+    let (a, b) = (t.file("a.txt", "one"), t.file("b.txt", "two"));
+    t.open(&a);
+    let mv = Command::MoveTab;
+    assert!(!t.h.app.can_move(0), "the only tab stays");
+    t.open(&b);
+    t.h.type_text("new ");
+    let from = t.tab_at("b.txt");
+    // No window came: nothing is lost.
+    t.command(mv);
+    t.h.click("OK");
+    assert_eq!(t.text(), "new two");
+    let to = t.dir.join("moved");
+    t.log.borrow_mut().moved = Some(to.clone());
+    // Let go in the strip, or Escape: it stays.
+    let out = (from.0, 300.0);
+    t.h.mouse_down(from, 1);
+    t.h.mouse_move(out, true);
+    assert!(t.h.has("Let go to open it in a new window"));
+    t.h.mouse_move(from, true);
+    assert!(!t.h.has("Let go to open it in a new window"));
+    t.h.mouse_up(from);
+    t.h.mouse_down(from, 1);
+    t.h.mouse_move(out, true);
+    t.h.send(Input { mouse: out, down: true, key: Some(Key::Escape), ..Input::default() });
+    t.h.mouse_up(out);
+    assert_eq!(t.h.labels(Role::Tab), ["a.txt", "b.txt"]);
+    t.h.mouse_down(from, 1);
+    t.h.mouse_move(out, true);
+    t.h.mouse_up(out);
+    assert_eq!(t.h.labels(Role::Tab), ["a.txt"]);
+    assert_eq!(t.log.borrow().at, Some(out));
+    assert!(!t.h.app.config.join("moving").read_dir().unwrap().any(|_| true), "no copy of the text stays");
+    t.restart();
+    assert_eq!(t.h.labels(Role::Tab), ["a.txt"], "it doesn't come back here");
+    // The new window.
+    t.h.app.session = None;
+    assert!(t.h.app.take_tab(&to));
+    t.h.idle();
+    assert_eq!(t.h.labels(Role::Tab), ["b.txt"]);
+    assert_eq!((t.text().as_str(), t.h.app.tab().modified(), t.h.app.must_ask()), ("new two", true, true));
+    assert!(!t.h.app.take_tab(&to), "only one window gets it");
+    assert_eq!(std::fs::read(&b).unwrap(), b"two", "the file is as it was");
+}
+
+#[test]
+fn an_empty_tab_moves_and_the_only_one_drags_its_window() {
+    let mut t = Test::new("moveempty");
+    t.h.app.settings.menu_bar = false;
+    let at = t.tab_at("Untitled");
+    t.h.mouse_down(at, 1);
+    t.h.mouse_move((at.0, 300.0), true);
+    assert_eq!(t.log.borrow().acts, [WindowAct::Drag]);
+    t.h.mouse_up(at);
+    t.keys("Mod+N");
+    let to = t.dir.join("moved");
+    t.log.borrow_mut().moved = Some(to.clone());
+    t.command(Command::MoveTab);
+    assert_eq!(t.h.app.tabs.len(), 1);
+    assert!(t.h.app.take_tab(&to));
+    assert_eq!(t.h.app.tabs.len(), 1);
+}
+
+#[test]
+fn a_dragged_tab_stays_under_the_mouse() {
+    let mut t = Test::new("reorder");
+    for n in ["a.txt", "b.txt", "c.txt"] {
+        let p = t.file(n, n);
+        t.open(&p);
+    }
+    let (a, c) = (t.tab_at("a.txt"), t.tab_at("c.txt"));
+    t.h.mouse_down(a, 1);
+    for i in 0..=20 {
+        t.h.mouse_move((a.0 + (c.0 - a.0) * i as f32 / 20.0, a.1), true);
+    }
+    for i in 0..5 {
+        t.h.mouse_move((c.0 + i as f32, c.1), true);
+        assert_eq!(t.h.labels(Role::Tab), ["b.txt", "c.txt", "a.txt"]);
+    }
+    t.h.mouse_up(c);
+    assert_eq!(t.text(), "a.txt");
+}
+
 /// Pictures to look at, in the folder NP_PICTURES: `cargo test -p np-desktop pictures -- --ignored`.
 #[test]
 #[ignore]
@@ -547,6 +895,86 @@ fn pictures() {
         let p = t.dir.join("work").join("song.mp3");
         t.open(&p);
         save(&t, &format!("{mode}-song"));
+        let at = t.tab_at("song.mp3");
+        t.h.mouse_down(at, 1);
+        t.h.mouse_move((at.0 + 60.0, 160.0), true);
+        save(&t, &format!("{mode}-pull"));
+        t.h.mouse_move(at, true);
+        t.h.mouse_up(at);
+        t.h.send(Input { mouse: at, right: true, ..Input::default() });
+        save(&t, &format!("{mode}-tabmenu"));
+        t.h.key(Key::Escape, Mods::default());
+        let shot = |t: &mut Test, name: &str| save(t, &format!("{mode}-{name}"));
+        let rest = |t: &mut Test, at| {
+            t.h.mouse_move(at, false);
+            t.h.now += Duration::from_secs(1);
+            t.h.send(Input { mouse: at, ..Input::default() });
+        };
+        let p = t.file("Meeting notes.md", "# Meeting notes\n\nWe met on **Tuesday** to talk about the *new design*. Everyone agreed that long lines should wrap at the edge of the window, so that nobody has to scroll sideways to read them.\n\n## To do\n\n- [x] Pick the colors\n- [ ] Ask `design` for icons\n- See the [plan](https://example.com)\n\n> Keep it simple.\n\n```rust\nfn main() {}\n```\n");
+        t.open(&p);
+        t.keys("Down");
+        t.h.key(Key::End, Mods { shift: true, ..Mods::default() });
+        t.h.send(Input { mouse: (520.0, 100.0), right: true, ..Input::default() });
+        shot(&mut t, "textmenu");
+        t.h.key(Key::Escape, Mods::default());
+        t.h.type_text("x");
+        t.keys("Mod+W");
+        shot(&mut t, "save");
+        t.h.click("Cancel");
+        t.keys("Mod+Shift+P");
+        shot(&mut t, "search");
+        t.h.type_text("wrap");
+        shot(&mut t, "found");
+        t.h.key(Key::Escape, Mods::default());
+        t.h.click("Encoding");
+        t.h.mouse_move(t.h.place("UTF-16 LE"), false);
+        shot(&mut t, "encoding");
+        t.h.key(Key::Escape, Mods::default());
+        t.h.click("Line ends");
+        shot(&mut t, "ends");
+        t.h.key(Key::Escape, Mods::default());
+        t.keys("Mod+,");
+        for page in ["Appearance", "Text", "Files", "Shortcuts"] {
+            t.h.click(page);
+            if page == "Appearance" {
+                t.h.click("Teal");
+                t.h.theme = (*t.h.app.theme).clone();
+                let at = t.h.place("Purple");
+                rest(&mut t, at);
+            }
+            shot(&mut t, &format!("settings-{page}"));
+        }
+        t.h.click("Search settings");
+        t.h.type_text("font");
+        shot(&mut t, "settings-search");
+        t.keys("Mod+W");
+        for i in 0..14 {
+            let p = t.file(&format!("Chapter {i}.txt"), "one two three one");
+            t.open(&p);
+        }
+        let at = t.tab_at("Chapter 12.txt");
+        rest(&mut t, at);
+        shot(&mut t, "many");
+        t.h.click("All open tabs");
+        shot(&mut t, "alltabs");
+        t.h.key(Key::Escape, Mods::default());
+        let at = t.h.out.tree.iter().find(|n| n.1.role() == Role::ListBoxOption && n.1.label() == Some("Chapter 3.txt")).unwrap().1.bounds().unwrap();
+        t.h.send(Input { mouse: (90.0, at.y0 as f32 + 10.0), right: true, ..Input::default() });
+        shot(&mut t, "panemenu");
+        t.h.key(Key::Escape, Mods::default());
+        t.keys("Mod+H");
+        t.h.type_text("one");
+        shot(&mut t, "find");
+        for w in [480, 360] {
+            t.h.size = (w, 480);
+            t.h.idle();
+            t.h.idle();
+            shot(&mut t, &format!("small{w}"));
+        }
+        t.keys("Mod+,");
+        t.h.idle();
+        shot(&mut t, "small-settings");
+        t.h.size = (1000, 700);
         t.h.app.settings.menu_bar = true;
         t.h.idle();
         t.h.click("File");

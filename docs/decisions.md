@@ -26,3 +26,8 @@ The first lines were taken from the repo on 2026-12-27.
 - 2026-12-30: One window: a second start hands its files to the open one, which comes to the front. Only `--new-window` makes another. Windows only so far | files opened from Explorer piled up as windows
 - 2026-12-30: Files that can't be shown are fainter in the folder pane, or hidden by a setting, and not in the palette | they only got in the way
 - 2026-12-30: The menu is one panel with pages instead of menus beside menus, with a line that explains each item. Rare commands are only in the palette and Settings | the old menus were confusing
+- 2026-12-30: A tab becomes its own window: drag it out, or *Move tab to a new window*. The old window keeps it until the new one has its text | the user could not separate a tab
+- 2026-12-31: Word wrap is on for text and off for code, each with its own setting; Windows 10 Notepad has it off | long lines ran off the side
+- 2026-12-31: A right click in the text opens a menu, Ctrl+Shift+T brings back a closed tab, and a button says its name and keys when the mouse rests on it | people expect it
+- 2026-12-31: The folder pane looks every 2 seconds, on another thread, for files that came or went; no watcher library | same on all systems, no dependency
+- 2026-12-31: Settings have pages, and the accent is picked from the six suite colors or typed | one long list was hard to use

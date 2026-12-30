@@ -1446,7 +1446,7 @@ dependencies = [
 
 [[package]]
 name = "notepad"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "calamine",
  "docx-lite",
@@ -1469,7 +1469,7 @@ dependencies = [
 
 [[package]]
 name = "np-desktop"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "accesskit_winit",
  "embed-resource",

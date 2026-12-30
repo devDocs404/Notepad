@@ -38,6 +38,10 @@ pub struct MenuItem {
     pub separate: bool,
     /// What it does, in plain words. Shows below the menu while the item is chosen.
     pub hint: String,
+    /// One of several, only one of which is on: a check mark, not a box to switch.
+    pub one_of: bool,
+    /// The name of the items below it. Nothing to click; also set `disabled`.
+    pub heading: bool,
 }
 
 /// A page of a `menu_book`.
@@ -51,6 +55,10 @@ pub struct MenuPage {
 impl MenuItem {
     pub fn new(label: impl Into<String>, keys: impl Into<String>) -> MenuItem {
         MenuItem { label: label.into(), keys: keys.into(), ..MenuItem::default() }
+    }
+
+    pub fn heading(label: impl Into<String>) -> MenuItem {
+        MenuItem { label: label.into(), heading: true, disabled: true, ..MenuItem::default() }
     }
 }
 
@@ -76,8 +84,14 @@ pub enum TabEvent {
     New,
     /// Dragged from one place to another.
     Move(usize, usize),
+    /// Held outside of the strip. Comes as long as it is there.
+    Pull(usize),
+    /// Let go there.
+    Out(usize),
     /// Right click.
     Menu(usize),
+    /// The button for all tabs, which is there when they don't fit.
+    List,
 }
 
 /// A row of a `list`.
@@ -93,6 +107,12 @@ pub struct ListRow {
     pub open: Option<bool>,
     /// Shown fainter: it can't be used here.
     pub dim: bool,
+    /// A frame around it: its menu is open.
+    pub marked: bool,
+    /// The name of the rows below it. It can't be chosen.
+    pub heading: bool,
+    /// `note` is a path: its end is what shows.
+    pub path: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +192,7 @@ impl Ui<'_> {
                 n.set_toggled(Toggled::True);
             }
         });
+        self.tip(r, label);
         a.clicked
     }
 
@@ -236,11 +257,8 @@ impl Ui<'_> {
     pub fn panel(&mut self, r: Rect) {
         let c = self.theme.colors;
         let rad = self.theme.radius as f32;
-        // A soft edge below, so it stands off the text.
-        for i in 1..=4 {
-            let i = i as f32;
-            self.canvas.shade(Rect::new(r.x + 4.0 - i, r.y + 4.0, r.w - 8.0 + i * 2.0, r.h - 4.0 + i * 2.0).scaled(self.scale), 0, 14);
-        }
+        // It falls a little down, so the panel stands off the text.
+        self.canvas.shadow(Rect { y: r.y + 4.0, ..r }.scaled(self.scale), rad * self.scale, 18.0 * self.scale, 46);
         self.fill(r, rad, c.surface);
         self.frame(r, rad, c.border_strong);
     }
@@ -312,7 +330,8 @@ impl Ui<'_> {
         let x = inner.x - f.scroll;
         let y = r.y + (r.h - 20.0) / 2.0;
         if text.is_empty() && pre.is_empty() {
-            self.text(inner, hint, BODY, c.text_3, 0.0);
+            // Beside the caret, not under it.
+            self.text(Rect { x: inner.x + 3.0, w: inner.w - 3.0, ..inner }, hint, BODY, c.text_3, 0.0);
         } else {
             let (s, e) = (f.anchor.min(f.caret), f.anchor.max(f.caret));
             if a.focused && s != e {
@@ -497,7 +516,7 @@ impl Ui<'_> {
         if (a.focused || keys) && self.enabled && count > 0 && self.input.mods == Mods::default() {
             let at = selected.unwrap_or(0).min(count - 1);
             let page = ((r.h / row_h) as usize).max(1);
-            let to = match self.input.key {
+            let mut to = match self.input.key {
                 Some(Key::Up) => Some(at.saturating_sub(1)),
                 Some(Key::Down) => Some(if selected.is_none() { 0 } else { (at + 1).min(count - 1) }),
                 Some(Key::PageUp) => Some(at.saturating_sub(page)),
@@ -506,6 +525,12 @@ impl Ui<'_> {
                 Some(Key::End) if !keys => Some(count - 1),
                 _ => None,
             };
+            // Past a heading, in the same direction; back when there is nothing behind it.
+            if let Some(t) = to.filter(|&t| row(t).heading) {
+                let down = t > at || selected.is_none();
+                let next = if down { (t + 1..count).find(|&i| !row(i).heading) } else { (0..t).rev().find(|&i| !row(i).heading) };
+                to = next.or(Some(at)).filter(|&i| !row(i).heading);
+            }
             if let Some(to) = to {
                 event = Some(ListEvent::Select(to));
                 self.scroll_to(id, to as f32 * row_h, row_h, r.h);
@@ -529,6 +554,11 @@ impl Ui<'_> {
             let item = row(i);
             let on = selected == Some(i);
             let rid = self.id(i);
+            if item.heading {
+                self.text(Rect::new(b.x + space::S12, b.y + 3.0, b.w - space::S24, row_h - 3.0), &item.label, SMALL.weight(600), c.text_3, 0.0);
+                self.node(rid, Role::Label, &item.label, b.and(r), |n| n.set_value(item.label.as_str()));
+                continue;
+            }
             let a = self.interact(rid, b, false);
             if a.right {
                 event = Some(ListEvent::Menu(i));
@@ -543,6 +573,9 @@ impl Ui<'_> {
             if on {
                 self.fill(Rect::new(b.x, b.y + ink_tab::INSET, ink_tab::THICKNESS, row_h - ink_tab::INSET * 2.0), ink_tab::RADIUS, c.accent);
             }
+            if item.marked {
+                self.frame(b.inset(2.0, 1.0), self.radius(), c.accent);
+            }
             let mut x = b.x + space::S12 + item.depth as f32 * space::S12;
             if let Some(open) = item.open {
                 self.icon(Rect::new(x - 2.0, b.y, 12.0, row_h), if open { Icon::Down } else { Icon::Right }, 10.0, c.text_3);
@@ -555,11 +588,23 @@ impl Ui<'_> {
                 x += 22.0;
             }
             let mut right = b.right() - space::S8;
+            let mut cut = false;
             if !item.note.is_empty() {
-                let w = self.measure(&item.note, SMALL, None).0.min(b.w / 2.0);
+                let all = self.measure(&item.note, SMALL, None).0;
+                let w = all.min(b.w / 2.0);
+                cut = all > w;
                 right -= w;
-                self.text(Rect::new(right, b.y, w, row_h), &item.note, SMALL, c.text_3, 1.0);
+                let note = if item.path { self.text_end(&item.note, SMALL, w) } else { item.note.clone() };
+                self.text(Rect::new(right, b.y, w, row_h), &note, SMALL, c.text_3, 1.0);
                 right -= space::S8;
+            }
+            if a.hovered {
+                let long = self.measure(&item.label, BODY, None).0 > right - x;
+                self.tip(b, &match (long, cut) {
+                    (_, true) => format!("{}\n{}", item.label, item.note),
+                    (true, _) => item.label.clone(),
+                    _ => String::new(),
+                });
             }
             self.text(Rect::new(x, b.y, right - x, row_h), &item.label, BODY, if on { c.text } else if item.dim { faint } else { c.text_2 }, 0.0);
             self.node(rid, Role::ListBoxOption, &item.label, b.and(r), |n| {
@@ -583,9 +628,9 @@ impl Ui<'_> {
     /// A menu that opens at the corner `at` and stays in the window. Draw it last,
     /// with the rest not `enabled`. `selected` is the row the arrow keys are on.
     pub fn menu(&mut self, label: &str, at: (f32, f32), items: &[MenuItem], selected: &mut Option<usize>) -> Option<MenuEvent> {
-        let foot = if items.iter().any(|i| !i.hint.is_empty()) { MENU_FOOT } else { 0.0 };
+        let foot = Self::menu_foot_height(items);
         let w = self.menu_width(items).max(if foot > 0.0 { MENU_HINT_W } else { 0.0 }).min(self.size.0 - 8.0);
-        let h = (self.menu_height(items) + 8.0 + foot).min(self.size.1 - 8.0);
+        let h = self.menu_full_height(items).min(self.size.1 - 8.0);
         let r = self.menu_place(at, w, h);
         let event = self.menu_keys(r, items, selected);
         self.panel(r);
@@ -676,6 +721,15 @@ impl Ui<'_> {
         items.iter().map(|i| self.mem.row_height() + if i.separate { MENU_GAP } else { 0.0 }).sum()
     }
 
+    fn menu_foot_height(items: &[MenuItem]) -> f32 {
+        if items.iter().any(|i| !i.hint.is_empty()) { MENU_FOOT } else { 0.0 }
+    }
+
+    /// The height of `menu` with these items, to open it above something.
+    pub fn menu_full_height(&self, items: &[MenuItem]) -> f32 {
+        self.menu_height(items) + 8.0 + Self::menu_foot_height(items)
+    }
+
     fn menu_place(&self, at: (f32, f32), w: f32, h: f32) -> Rect {
         Rect::new(at.0.min(self.size.0 - w - 4.0).max(4.0), at.1.min(self.size.1 - h - 4.0).max(4.0), w, h)
     }
@@ -751,6 +805,11 @@ impl Ui<'_> {
             let b = Rect::new(view.x, y, view.w, row_h);
             y += row_h;
             let mid = self.id(i);
+            if item.heading {
+                self.text(Rect::new(b.x + space::S8, b.y + 2.0, b.w - space::S16, row_h - 2.0), &item.label, SMALL.weight(600), c.text_3, 0.0);
+                self.node(mid, Role::Label, &item.label, b, |n| n.set_value(item.label.as_str()));
+                continue;
+            }
             let over = self.input.moved && self.mouse_in(b);
             let a = if item.disabled { Response::default() } else { self.interact(mid, b, false) };
             // One that can't be used still says why.
@@ -767,7 +826,7 @@ impl Ui<'_> {
             let mark = Rect::new(b.x + 4.0, b.y, 20.0, row_h);
             match item.checked {
                 // Something to switch: an empty box says so while it is off.
-                Some(on) if !item.hint.is_empty() => {
+                Some(on) if !item.hint.is_empty() && !item.one_of => {
                     let q = mark.center(14.0, 14.0);
                     if on {
                         self.fill(q, 3.0, c.accent);
@@ -783,7 +842,7 @@ impl Ui<'_> {
             let line = Rect::new(b.x + 28.0, b.y, b.w - 28.0 - space::S8, row_h);
             self.text(line, &item.label, BODY, fg, 0.0);
             self.text(line, &item.keys, SMALL, c.text_3, 1.0);
-            let role = if item.checked.is_some() { Role::MenuItemCheckBox } else { Role::MenuItem };
+            let role = if item.one_of { Role::MenuItemRadio } else if item.checked.is_some() { Role::MenuItemCheckBox } else { Role::MenuItem };
             self.node(mid, role, &item.label, b, |n| {
                 n.add_action(Action::Click);
                 if let Some(on) = item.checked {
@@ -807,21 +866,37 @@ impl Ui<'_> {
     // ------------------------------------------------------------ tabs
 
     /// The tabs from the left of `r`, then a button for a new one. Returns the
-    /// width used too: what is right of it can move the window.
-    pub fn tabs(&mut self, r: Rect, tabs: &[Tab], current: usize) -> (f32, Option<TabEvent>) {
+    /// width used too: what is right of it can move the window. `new_tip` is for the button.
+    pub fn tabs(&mut self, r: Rect, tabs: &[Tab], current: usize, new_tip: &str) -> (f32, Option<TabEvent>) {
         const PLUS: f32 = 36.0;
+        /// Narrower than this a name can't be read: the strip scrolls instead.
+        const NAME: f32 = 140.0;
         let c = self.theme.colors;
         let mut event = None;
-        let w = ((r.w - PLUS) / tabs.len().max(1) as f32).clamp(56.0, 200.0);
+        let count = tabs.len().max(1) as f32;
+        let mut buttons = PLUS;
+        let mut new = true;
+        let mut w = ((r.w - PLUS) / count).clamp(NAME, 200.0);
+        let list = w * count > r.w - PLUS + 0.5 && tabs.len() > 1;
+        if list {
+            buttons += 32.0;
+            // The name needs the room more: a new tab also comes from the menu and the keys.
+            if r.w - buttons < 100.0 {
+                buttons = 32.0;
+                new = false;
+            }
+        }
+        w = w.min((r.w - buttons).max(56.0));
         let all = w * tabs.len() as f32;
         let id = self.begin("tabs", Role::TabList, "Tabs", r);
-        let view = Rect { w: (r.w - PLUS).min(all).max(0.0), ..r };
+        let view = Rect { w: (r.w - buttons).min(all).max(0.0), ..r };
         let max = (all - view.w).max(0.0);
         let wheel = self.take_wheel(view);
         // Brings the current tab into view when it changes, not after each scroll.
         let last = Id::from(id.0 ^ 1);
         let mut off = self.mem.scroll.get(&id).copied().unwrap_or(0.0) + wheel.0 + wheel.1;
-        let now = current as f32 + tabs.len() as f32 * 1000.0;
+        // Also when the strip got another width.
+        let now = current as f32 + tabs.len() as f32 * 1000.0 + (view.w / 4.0).floor() / 1024.0;
         if self.mem.scroll.insert(last, now) != Some(now) {
             let x = current as f32 * w;
             off = off.min(x).max(x + w - view.w);
@@ -837,9 +912,17 @@ impl Ui<'_> {
             let on = i == current;
             let tid = self.id(i);
             let close = Rect::new(b.right() - 28.0, b.y + (b.h - 20.0) / 2.0, 20.0, 20.0);
-            let over_close = (on || w > 90.0) && self.mouse_in(close);
+            let over_close = (on || w > 90.0) && self.mouse_in(close) && self.mouse_in(view);
+            let drag = self.mem.active == Some(tid);
             let a = self.interact(tid, b, false);
-            if a.middle {
+            let (x, y) = self.input.mouse;
+            let out = drag && (y < r.y - 20.0 || y > r.bottom() + 24.0 || x < -20.0 || x > self.size.0 + 20.0);
+            if out && a.held && self.input.key == Some(Key::Escape) {
+                self.input.key = None;
+                self.mem.active = None;
+            } else if out && (a.held || self.input.released) {
+                event = Some(if a.held { TabEvent::Pull(i) } else { TabEvent::Out(i) });
+            } else if a.middle {
                 event = Some(TabEvent::Close(i));
             } else if a.right {
                 event = Some(TabEvent::Menu(i));
@@ -848,12 +931,14 @@ impl Ui<'_> {
             } else if a.clicked && (over_close || self.input.action.is_some()) {
                 event = Some(if over_close { TabEvent::Close(i) } else { TabEvent::Select(i) });
             }
-            if a.held && self.input.moved && !over_close {
+            if a.held && self.input.moved && !over_close && !out {
                 let to = (((self.input.mouse.0 - r.x + off) / w).max(0.0) as usize).min(tabs.len() - 1);
                 // Only once the mouse is well inside the other tab.
                 let inside = ((self.input.mouse.0 - r.x + off) / w).fract();
                 if (to > i && inside > 0.4) || (to < i && inside < 0.6) {
                     event = Some(TabEvent::Move(i, to));
+                    // The mouse holds the tab, not its old place.
+                    self.mem.active = Some(self.id(to));
                 }
             }
             let top = Rect::new(b.x + 2.0, b.y + 5.0, b.w - 4.0, b.h);
@@ -862,11 +947,18 @@ impl Ui<'_> {
                 self.fill(Rect::new(top.x + space::S12, top.y, top.w - space::S24, 2.0), 1.0, c.accent);
             } else if a.hovered {
                 self.fill(Rect { h: b.h - 10.0, ..top }, self.radius(), c.surface_2);
+            } else if i + 1 != current && i + 1 < tabs.len() {
+                self.fill(Rect::new(b.right() - 1.0, b.y + 13.0, 1.0, b.h - 24.0), 0.0, c.border);
+            }
+            if over_close {
+                self.tip(close, "Close tab");
+            } else {
+                self.tip(b.and(view), if t.hint.is_empty() { &t.title } else { &t.hint });
             }
             let show_close = on || a.hovered;
             let label = Rect::new(b.x + space::S12, b.y + 2.0, b.w - space::S12 - 32.0, b.h - 2.0);
             self.text(label, &t.title, BODY, if on { c.text } else { c.text_2 }, 0.0);
-            if t.modified && !over_close {
+            if t.modified && !a.hovered {
                 self.fill(close.center(7.0, 7.0), 4.0, c.accent);
             } else if show_close {
                 if over_close {
@@ -888,12 +980,22 @@ impl Ui<'_> {
             });
         }
         self.unclip();
-        if self.icon_button(Rect::new(view.right() + 4.0, r.y + 6.0, 28.0, 28.0), Icon::Plus, "New tab", false) {
-            event = Some(TabEvent::New);
+        let plus = Rect::new(view.right() + 4.0, r.y + 6.0, 28.0, 28.0);
+        if new {
+            if self.icon_button(plus, Icon::Plus, "New tab", false) {
+                event = Some(TabEvent::New);
+            }
+            self.tip(plus, new_tip);
+        }
+        if list {
+            let b = Rect::new(view.right() + if new { 36.0 } else { 4.0 }, r.y + 6.0, 28.0, 28.0);
+            if self.icon_button(b, Icon::Down, "All open tabs", false) {
+                event = Some(TabEvent::List);
+            }
         }
         self.end();
-        self.out.again |= event.is_some();
-        (view.w + PLUS, event)
+        self.out.again |= event.is_some_and(|e| !matches!(e, TabEvent::Pull(_)));
+        (view.w + buttons, event)
     }
 
     /// A part of the status bar, right of `x`. With `click` it is a button. Returns its width.

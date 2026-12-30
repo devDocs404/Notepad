@@ -76,6 +76,8 @@ pub trait Canvas {
     fn rgba(&mut self, x: i32, y: i32, w: i32, h: i32, data: &[u8]);
     /// Blends `color` over a box: `alpha` 0 to 255.
     fn shade(&mut self, r: Rect, color: u32, alpha: u8);
+    /// A soft shadow around a box, `blur` wide. Only outside of it: the box is drawn over the rest.
+    fn shadow(&mut self, r: Rect, radius: f32, blur: f32, alpha: u8);
     /// Until `pop`, draw only inside `r`; with `origin`, its corner is also (0, 0).
     fn push(&mut self, r: Rect, origin: bool);
     fn pop(&mut self);
@@ -222,6 +224,29 @@ impl Canvas for Pixels<'_> {
     fn shade(&mut self, r: Rect, color: u32, alpha: u8) {
         let (x0, y0, x1, y1) = self.edges(r);
         self.blend(x0, y0, x1 - x0, y1 - y0, |_, _| (color, alpha as u32));
+    }
+
+    fn shadow(&mut self, r: Rect, radius: f32, blur: f32, alpha: u8) {
+        let (x0, y0, x1, y1) = self.edges(r);
+        let (hw, hh) = ((x1 - x0) as f32 / 2.0, (y1 - y0) as f32 / 2.0);
+        if hw <= 0.0 || hh <= 0.0 {
+            return;
+        }
+        let rad = radius.clamp(0.0, hw.min(hh));
+        let m = blur.ceil() as i32;
+        let at = |x: i32, y: i32| {
+            let qx = ((x - m) as f32 + 0.5 - hw).abs() - hw + rad;
+            let qy = ((y - m) as f32 + 0.5 - hh).abs() - hh + rad;
+            let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - rad;
+            let k = (1.0 - d.max(0.0) / blur).max(0.0);
+            (0, (k * k * alpha as f32) as u32)
+        };
+        // Four bands around the box; its corners are round, so they reach a little into it.
+        let (w, h, e) = (x1 - x0 + 2 * m, y1 - y0 + 2 * m, (m + rad.ceil() as i32).min((y1 - y0) / 2 + m));
+        self.blend(x0 - m, y0 - m, w, e, at);
+        self.blend(x0 - m, y1 + m - e, w, e, |x, y| at(x, y + h - e));
+        self.blend(x0 - m, y0 - m + e, m, h - 2 * e, |x, y| at(x, y + e));
+        self.blend(x1, y0 - m + e, m, h - 2 * e, |x, y| at(x + w - m, y + e));
     }
 
     fn push(&mut self, r: Rect, origin: bool) {

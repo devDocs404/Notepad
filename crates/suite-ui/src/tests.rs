@@ -20,7 +20,7 @@ fn run(d: &mut Demo, ui: &mut Ui) {
     let menu = d.menu;
     ui.enabled = !menu;
     let tabs: Vec<Tab> = (0..3).map(|i| Tab { title: format!("tab {i}"), modified: i == 1, ..Tab::default() }).collect();
-    if let (_, Some(e)) = ui.tabs(Rect::new(0.0, 0.0, 600.0, 40.0), &tabs, d.tab) {
+    if let (_, Some(e)) = ui.tabs(Rect::new(0.0, 0.0, 600.0, 40.0), &tabs, d.tab, "New tab") {
         d.picks.push(format!("{e:?}"));
         if let TabEvent::Select(i) = e {
             d.tab = i;

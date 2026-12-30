@@ -43,6 +43,8 @@ pub enum Kind {
     Sql,
     /// CSS and SCSS (`.css`, `.scss`).
     Css,
+    /// Markdown: headings, lists, links, bold, code.
+    Markdown,
 }
 
 /// A colored piece of text: [start, end) in UTF-16 units, and its role.
@@ -85,6 +87,7 @@ pub fn kind(path: &str) -> Option<Kind> {
         Some("sh" | "bash" | "zsh" | "ps1" | "psm1" | "psd1") => Some(Kind::Shell),
         Some("sql") => Some(Kind::Sql),
         Some("css" | "scss") => Some(Kind::Css),
+        Some("md" | "markdown" | "mdown" | "mkd") => Some(Kind::Markdown),
         _ => None,
     }
 }
@@ -332,6 +335,8 @@ enum Open {
     XmlCdata,
     /// A `/* ... */` block comment spanning multiple lines.
     BlockComment,
+    /// A Markdown code block that began with `n` of these.
+    Fence { c: u16, n: usize },
 }
 
 /// A character that can open a multi-line token in this type: the search
@@ -346,6 +351,7 @@ fn opens_lines(k: Kind, c: u16) -> bool {
         Kind::Rust | Kind::CLike | Kind::Sql | Kind::Css => c == ch(b'/'),
         Kind::Js => c == ch(b'/') || c == ch(b'`'),
         Kind::Shell => c == ch(b'"') || c == ch(b'\''),
+        Kind::Markdown => c == ch(b'`') || c == ch(b'~'),
         Kind::Ini | Kind::Json | Kind::Yaml => false,
     }
 }
@@ -498,6 +504,9 @@ fn is_number(t: &[u16], s: usize, e: usize) -> bool {
 /// start. Returns what is open at the next line. Pushes spans only when `emit`.
 fn lex_conf(k: Kind, t: &[u16], ls: usize, le: usize, open: Open, out: &mut Vec<Span>, emit: bool) -> Open {
     let mut o = Out { v: out, emit };
+    if k == Kind::Markdown {
+        return markdown_line(&mut o, t, ls, le, open);
+    }
     match open {
         Open::Cont => {
             // A continued .properties value: plain.
@@ -528,7 +537,7 @@ fn lex_conf(k: Kind, t: &[u16], ls: usize, le: usize, open: Open, out: &mut Vec<
         Open::BlockComment => {
             return code_line(k, &mut o, t, ls, le, Open::BlockComment);
         }
-        Open::None => {}
+        Open::None | Open::Fence { .. } => {}
     }
     let s = skip_ws(t, ls, le);
     if s >= le {
@@ -540,7 +549,7 @@ fn lex_conf(k: Kind, t: &[u16], ls: usize, le: usize, open: Open, out: &mut Vec<
         Kind::Ini => c == ch(b'#') || c == ch(b';'),
         Kind::Properties => c == ch(b'#') || c == ch(b'!'),
         Kind::Python | Kind::Shell => c == ch(b'#'),
-        Kind::Json | Kind::Xml | Kind::Rust | Kind::Js | Kind::CLike | Kind::Sql | Kind::Css => false,
+        Kind::Json | Kind::Xml | Kind::Rust | Kind::Js | Kind::CLike | Kind::Sql | Kind::Css | Kind::Markdown => false,
     };
     if comment {
         o.push(s, le, COMMENT);
@@ -571,7 +580,111 @@ fn lex_conf(k: Kind, t: &[u16], ls: usize, le: usize, open: Open, out: &mut Vec<
         Kind::Python | Kind::Rust | Kind::Js | Kind::CLike | Kind::Shell | Kind::Sql | Kind::Css => {
             code_line(k, &mut o, t, s, le, Open::None)
         }
-        Kind::Json => Open::None,
+        Kind::Json | Kind::Markdown => Open::None,
+    }
+}
+
+/// How often `c` stands at `s` in a row.
+fn run(t: &[u16], s: usize, le: usize, c: u16) -> usize {
+    t[s..le].iter().take_while(|&&x| x == c).count()
+}
+
+fn markdown_line(o: &mut Out, t: &[u16], ls: usize, le: usize, open: Open) -> Open {
+    let s = skip_ws(t, ls, le);
+    if let Open::Fence { c, n } = open {
+        let ends = s < le && run(t, s, le, c) >= n && skip_ws(t, s + run(t, s, le, c), le) >= le;
+        o.push(s, le, if ends { COMMENT } else { STRING });
+        return if ends { Open::None } else { open };
+    }
+    if s >= le {
+        return Open::None;
+    }
+    let c = t[s];
+    let n = run(t, s, le, c);
+    let gap = |i: usize| i >= le || is_ws(t[i]);
+    if n >= 3 && (c == ch(b'~') || c == ch(b'`') && !t[s + n..le].contains(&c)) {
+        o.push(s, le, COMMENT);
+        return Open::Fence { c, n };
+    }
+    if c == ch(b'#') && n <= 6 && gap(s + n) {
+        o.push(s, le, KEYWORD);
+        return Open::None;
+    }
+    if b"-*_".iter().any(|&m| c == ch(m)) && t[s..le].iter().all(|&x| x == c || is_ws(x)) && t[s..le].iter().filter(|&&x| x == c).count() >= 3 {
+        o.push(s, le, COMMENT);
+        return Open::None;
+    }
+    let mut i = s;
+    while i < le && t[i] == ch(b'>') {
+        o.push(i, i + 1, COMMENT);
+        i = skip_ws(t, i + 1, le);
+    }
+    let digits = t[i..le].iter().take(9).take_while(|&&x| (ch(b'0')..=ch(b'9')).contains(&x)).count();
+    let mark = if i < le && b"-*+".iter().any(|&m| t[i] == ch(m)) {
+        1
+    } else if digits > 0 && i + digits < le && (t[i + digits] == ch(b'.') || t[i + digits] == ch(b')')) {
+        digits + 1
+    } else {
+        0
+    };
+    if mark > 0 && gap(i + mark) {
+        o.push(i, i + mark, CONSTANT);
+        i = skip_ws(t, i + mark, le);
+        // A box to tick.
+        if i + 3 <= le && t[i] == ch(b'[') && t[i + 2] == ch(b']') && (is_ws(t[i + 1]) || t[i + 1] | 32 == ch(b'x')) && gap(i + 3) {
+            o.push(i, i + 3, CONSTANT);
+            i += 3;
+        }
+    }
+    markdown_text(o, t, i, le);
+    Open::None
+}
+
+/// Code, links, bold and italic in [i, le).
+fn markdown_text(o: &mut Out, t: &[u16], mut i: usize, le: usize) {
+    /// The other end is looked for only so far: a long line of loose marks stays fast.
+    const FAR: usize = 1000;
+    let letter = |i: usize| char::from_u32(t[i] as u32).is_some_and(char::is_alphanumeric);
+    while i < le {
+        let c = t[i];
+        let far = le.min(i + FAR);
+        if c == ch(b'\\') {
+            i += 2;
+        } else if c == ch(b'`') {
+            let n = run(t, i, le, c);
+            let mut j = i + n;
+            while j < far && run(t, j, far, c) != n {
+                j += run(t, j, far, c).max(1);
+            }
+            if j < far {
+                o.push(i, j + n, STRING);
+                i = j;
+            }
+            i += n;
+        } else if (c == ch(b'*') || c == ch(b'_')) && (c == ch(b'*') || i == 0 || is_break(t[i - 1]) || !letter(i - 1)) {
+            let n = run(t, i, le, c);
+            let from = i + n;
+            let end = (from < le && !is_ws(t[from]) && n <= 3).then(|| (from + 1..far).find(|&j| t[j] == c && t[j - 1] != c && !is_ws(t[j - 1]) && run(t, j, far, c) >= n)).flatten();
+            match end {
+                Some(j) => {
+                    o.push(i, j + n, if n > 1 { ENTITY } else { VARIABLE });
+                    i = j + n;
+                }
+                None => i = from,
+            }
+        } else if c == ch(b'[') {
+            let close = (i + 1..far).find(|&j| t[j] == ch(b']')).filter(|&j| j + 1 < le && t[j + 1] == ch(b'('));
+            match close.and_then(|j| Some((j, (j + 2..far).find(|&e| t[e] == ch(b')'))?))) {
+                Some((j, e)) => {
+                    o.push(i, j + 1, KEY);
+                    o.push(j + 1, e + 1, STRING);
+                    i = e + 1;
+                }
+                None => i += 1,
+            }
+        } else {
+            i += 1;
+        }
     }
 }
 
@@ -1800,7 +1913,7 @@ mod tests {
                 s.push_str(parts[(seed >> 16) as usize % parts.len()]);
             }
             let t = w(&s);
-            for k in [Kind::Env, Kind::Ini, Kind::Toml, Kind::Properties, Kind::Yaml, Kind::Xml, Kind::Python, Kind::Rust, Kind::Js, Kind::CLike, Kind::Shell, Kind::Sql, Kind::Css] {
+            for k in [Kind::Env, Kind::Ini, Kind::Toml, Kind::Properties, Kind::Yaml, Kind::Xml, Kind::Python, Kind::Rust, Kind::Js, Kind::CLike, Kind::Shell, Kind::Sql, Kind::Css, Kind::Markdown] {
                 for from in 0..=t.len() {
                     let sp = spans(k, &t, from, t.len());
                     let mut last = 0;
@@ -1891,9 +2004,22 @@ mod tests {
             ("schema.sql", Kind::Sql),
             ("styles.css", Kind::Css),
             ("index.html", Kind::Xml),
+            ("README.md", Kind::Markdown),
         ] {
             assert_eq!(kind(p), Some(k), "{p}");
         }
+    }
+
+    #[test]
+    fn markdown_colors_its_marks_and_leaves_plain_words() {
+        let md = "# Head\n\nsome *it* and **bold** 2 * 3 * 4 snake_case_name `code` [link](http://a.b)\n- [x] done\n> said\n```rs\n# not a head\n```\nplain #tag\n---\n";
+        let t = w(md);
+        let sp = spans(Kind::Markdown, &t, 0, t.len());
+        let got: Vec<(&str, u8)> = sp.iter().map(|&(a, b, r)| (&md[a..b], r)).collect();
+        assert_eq!(got, [("# Head", KEYWORD), ("*it*", VARIABLE), ("**bold**", ENTITY), ("`code`", STRING), ("[link]", KEY), ("(http://a.b)", STRING), ("-", CONSTANT), ("[x]", CONSTANT), (">", COMMENT), ("```rs", COMMENT), ("# not a head", STRING), ("```", COMMENT), ("---", COMMENT)]);
+        // From the middle of a code block it is the same.
+        let from = md.find("# not").unwrap();
+        assert_eq!(spans(Kind::Markdown, &t, from, from + 5)[0].2, STRING);
     }
 
     #[test]

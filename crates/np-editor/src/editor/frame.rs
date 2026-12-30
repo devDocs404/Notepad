@@ -31,6 +31,8 @@ impl Editor {
         let (mx, my) = (ui.input.mouse.0 * ui.scale - x, ui.input.mouse.1 * ui.scale - y);
         if over && ui.input.pressed {
             self.mouse_down(mx, my, ui.input.mods.shift, ui.input.clicks);
+        } else if over && ui.input.right {
+            self.right_down(mx, my);
         } else if self.drag.is_some() && ui.input.down {
             self.mouse_move(mx, my);
         }

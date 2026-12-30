@@ -24,6 +24,8 @@ macro_rules! commands {
 commands! {
     New "file.new" "New tab" "Mod+N Mod+T";
     NewWindow "file.new_window" "New window" "Mod+Shift+N";
+    MoveTab "file.move_tab" "Move tab to a new window" "";
+    ReopenTab "file.reopen_tab" "Reopen closed tab" "Mod+Shift+T";
     Open "file.open" "Open file..." "Mod+O";
     OpenFolder "file.open_folder" "Open folder..." "";
     Recent "file.recent" "Recent files..." "Mod+R";
@@ -92,6 +94,8 @@ impl Command {
         match self {
             New => "Starts an empty text in a new tab.",
             NewWindow => "Opens a second Notepad window.",
+            MoveTab => "Gives this tab its own window. You can also drag the tab out.",
+            ReopenTab => "Brings back the tab you closed last, with its text.",
             Open => "Picks one or more files. Each opens in its own tab.",
             OpenFolder => "Shows all files of a folder at the side.",
             Recent => "Lists the files you opened last.",
@@ -141,7 +145,7 @@ impl Command {
 pub const MENUS: &[(&str, Icon, &[Option<Command>])] = {
     use Command::*;
     &[
-        ("File", Icon::File, &[Some(New), Some(NewWindow), None, Some(Open), Some(OpenFolder), Some(Recent), None, Some(Save), Some(SaveAs), Some(SaveAll), None, Some(Print), None, Some(CloseTab), Some(CloseWindow)]),
+        ("File", Icon::File, &[Some(New), Some(NewWindow), Some(MoveTab), Some(ReopenTab), None, Some(Open), Some(OpenFolder), Some(Recent), None, Some(Save), Some(SaveAs), Some(SaveAll), None, Some(Print), None, Some(CloseTab), Some(CloseWindow)]),
         ("Edit", Icon::Pencil, &[Some(Undo), Some(Redo), None, Some(Cut), Some(Copy), Some(Paste), Some(Delete), Some(SelectAll), None, Some(Find), Some(Replace), Some(Goto)]),
         ("View", Icon::Eye, &[Some(FolderPane), Some(Preview), Some(SplitPreview), Some(FocusMode), None, Some(Wrap), Some(LineNumbers), Some(Syntax), None, Some(ZoomIn), Some(ZoomOut), Some(ZoomReset)]),
         ("Tools", Icon::Tools, &[Some(Palette), None, Some(TimeDate), Some(Duplicate), Some(FormatJson), None, Some(FollowTail)]),

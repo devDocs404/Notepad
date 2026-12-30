@@ -3,7 +3,7 @@
 //! run all of it on every system.
 
 use crate::commands::{Command, Keymap, MENUS};
-use crate::files::{Body, Show, Tab};
+use crate::files::{Body, Closed, Show, Tab};
 use crate::find::FindBar;
 use crate::folder::Folder;
 use crate::settings::{Settings, State};
@@ -43,6 +43,8 @@ pub enum WindowAct {
 /// What the app needs from the system.
 pub trait Host {
     fn window(&mut self, act: WindowAct);
+    /// A new window with the tab that is in this folder, at this place of the window. True once it has it.
+    fn move_out(&mut self, tab: &Path, at: Option<(f32, f32)>) -> bool;
     fn open_files(&mut self, dir: Option<&Path>) -> Vec<PathBuf>;
     fn save_file(&mut self, dir: Option<&Path>, name: &str) -> Option<PathBuf>;
     fn pick_folder(&mut self, dir: Option<&Path>) -> Option<PathBuf>;
@@ -72,8 +74,11 @@ pub enum Act {
     Encoding(Encoding),
     Reopen(Encoding),
     Eol(&'static str),
+    /// Go to this tab.
+    Go(u64),
     CloseTab(u64),
     CloseOthers(u64),
+    MoveOut(u64),
     /// Close it without saving, then go on with the next one.
     Discard(u64, Box<Act>),
     SaveThen(u64, Box<Act>),
@@ -94,6 +99,8 @@ pub enum Prompt {
     NewFile(PathBuf),
     NewFolder(PathBuf),
     Rename(PathBuf),
+    /// For the setting at this place of `ITEMS`.
+    Color(usize),
 }
 
 struct Level {
@@ -109,6 +116,8 @@ struct Level {
 pub enum Search {
     All,
     Recent,
+    /// The open tabs.
+    Tabs,
     Theme(usize),
     Font(usize),
 }
@@ -117,15 +126,33 @@ struct Row {
     icon: Option<Icon>,
     label: String,
     note: String,
-    act: Act,
+    /// None: the name of the rows below it.
+    act: Option<Act>,
+}
+
+impl Row {
+    fn new(label: impl Into<String>, note: impl Into<String>, act: Act) -> Row {
+        Row { icon: None, label: label.into(), note: note.into(), act: Some(act) }
+    }
+
+    fn heading(label: &str) -> Row {
+        Row { icon: None, label: label.into(), note: String::new(), act: None }
+    }
+}
+
+/// The first row that can be chosen.
+fn first_row(rows: &[Row]) -> usize {
+    rows.iter().position(|r| r.act.is_some()).unwrap_or(0)
 }
 
 enum Overlay {
     Menu(Level),
     /// All of `MENUS`, one page at a time.
     Book { at: (f32, f32), page: usize, selected: Option<usize> },
-    Palette { what: Search, query: String, rows: Vec<Row>, selected: usize },
-    Dialog { title: String, text: String, buttons: Vec<(String, Act)> },
+    /// `fresh`: the rows are new, so the chosen one has to come into view.
+    Palette { what: Search, query: String, rows: Vec<Row>, selected: usize, fresh: bool },
+    /// `about`: a small line below the title, such as a folder.
+    Dialog { title: String, about: String, text: String, buttons: Vec<(String, Act)> },
     Prompt { what: Prompt, value: String, error: String },
 }
 
@@ -147,6 +174,8 @@ pub struct App {
     pub(crate) save_at: Option<Instant>,
     pub(crate) tail_at: Instant,
     pub(crate) discarded: HashSet<u64>,
+    /// The last one was closed last.
+    pub(crate) closed: Vec<Closed>,
     pub(crate) find: FindBar,
     /// Only the text, until F11 again. Not remembered.
     pub(crate) focus_mode: bool,
@@ -158,6 +187,8 @@ pub struct App {
     pub(crate) now: Instant,
     /// The command that waits for its new key, in the Settings tab.
     pub(crate) capture: Option<Command>,
+    /// A tab is held outside of the strip.
+    pulled: bool,
     message: Option<(String, Instant)>,
     overlay: Option<Overlay>,
     files: Vec<String>,
@@ -167,9 +198,9 @@ pub struct App {
     /// Say it even when there is no update.
     update_asked: bool,
     shared_stamp: Option<(SystemTime, u64)>,
-    /// The search of the Settings tab, and a value there that is not complete yet.
+    /// The search of the Settings tab, and its open page.
     pub(crate) settings_query: String,
-    pub(crate) settings_draft: Option<String>,
+    pub(crate) settings_page: usize,
 }
 
 impl App {
@@ -199,11 +230,13 @@ impl App {
             save_at: None,
             tail_at: now,
             discarded: HashSet::new(),
+            closed: Vec::new(),
             focus_text: true,
             now,
             capture: None,
             focus_mode: false,
             zoom_by: 0.0,
+            pulled: false,
             message: None,
             overlay: None,
             files: Vec::new(),
@@ -213,7 +246,7 @@ impl App {
             update_asked: false,
             shared_stamp: None,
             settings_query: String::new(),
-            settings_draft: None,
+            settings_page: 0,
         };
         if !app.keys.problems.is_empty() {
             app.say(format!("keys.toml: {}", app.keys.problems[0]));
@@ -255,7 +288,11 @@ impl App {
     }
 
     pub(crate) fn dialog(&mut self, title: &str, text: impl Into<String>, buttons: Vec<(&str, Act)>) {
-        self.overlay = Some(Overlay::Dialog { title: title.into(), text: text.into(), buttons: buttons.into_iter().map(|(l, a)| (l.to_string(), a)).collect() });
+        self.dialog_about(title, "", text, buttons);
+    }
+
+    pub(crate) fn dialog_about(&mut self, title: impl Into<String>, about: impl Into<String>, text: impl Into<String>, buttons: Vec<(&str, Act)>) {
+        self.overlay = Some(Overlay::Dialog { title: title.into(), about: about.into(), text: text.into(), buttons: buttons.into_iter().map(|(l, a)| (l.to_string(), a)).collect() });
     }
 
     pub(crate) fn error(&mut self, text: impl Into<String>) {
@@ -372,6 +409,7 @@ impl App {
         let s = &self.settings;
         let text = self.tab().text();
         Some(match c {
+            Command::Wrap if self.tab().is_code() => s.wrap_code,
             Command::Wrap => s.wrap,
             Command::LineNumbers => s.line_numbers,
             Command::Syntax => s.syntax,
@@ -396,6 +434,8 @@ impl App {
             Replace => t.text().is_some_and(|d| !d.read_only),
             Save | SaveAs => t.text().is_some_and(|d| !d.read_only),
             Reveal | FollowTail => t.path.is_some() && (c == Reveal || text),
+            MoveTab => self.can_move(self.current),
+            ReopenTab => !self.closed.is_empty(),
             Preview => t.can_preview(),
             SplitPreview => t.is_markdown(),
             _ => true,
@@ -410,6 +450,8 @@ impl App {
         match c {
             New => self.new_tab(),
             NewWindow => self.host.window(WindowAct::New),
+            MoveTab => self.move_out(self.tab().id, None),
+            ReopenTab => self.reopen_tab(),
             Open => {
                 let dir = self.dir();
                 for p in self.host.open_files(dir.as_deref()) {
@@ -463,6 +505,8 @@ impl App {
             ZoomIn => self.zoom(self.tab().zoom + 10),
             ZoomOut => self.zoom(self.tab().zoom - 10),
             ZoomReset => self.zoom(100),
+            // Code and other text each have their own.
+            Wrap if self.tab().is_code() => self.change(|s| s.wrap_code = !s.wrap_code),
             Wrap => self.change(|s| s.wrap = !s.wrap),
             LineNumbers => self.change(|s| s.line_numbers = !s.line_numbers),
             Syntax => self.change(|s| s.syntax = !s.syntax),
@@ -569,7 +613,7 @@ impl App {
             }
             Act::Set(i, v) => self.change(|s| {
                 use crate::settings::Kind;
-                if let Kind::Choice(_, f) | Kind::Font(f) | Kind::Theme(f) | Kind::Text(f, _) = crate::settings::ITEMS[i].kind {
+                if let Kind::Choice(_, f) | Kind::Font(f) | Kind::Theme(f) | Kind::Color(f) = crate::settings::ITEMS[i].kind {
                     *f(s) = v;
                 }
             }),
@@ -595,7 +639,13 @@ impl App {
                     d.editor.replace_text(&t.encode_utf16().collect::<Vec<_>>());
                 }
             }
+            Act::Go(id) => {
+                if let Some(i) = self.index(id) {
+                    self.select(i);
+                }
+            }
             Act::CloseTab(id) => self.close_tab(id),
+            Act::MoveOut(id) => self.move_out(id, None),
             Act::CloseOthers(id) => {
                 let next = self.tabs.iter().find(|t| t.id != id).map(|t| t.id);
                 if let Some(other) = next {
@@ -661,6 +711,12 @@ impl App {
         self.overlay = Some(Overlay::Menu(Level { label: label.into(), at, items, selected: None, bar: None }));
     }
 
+    /// A menu that ends just above this place: the status bar has no room below it.
+    fn menu_above(&mut self, label: &str, at: (f32, f32), items: Vec<(MenuItem, Act)>, ui: &Ui) {
+        let all: Vec<MenuItem> = items.iter().map(|i| i.0.clone()).collect();
+        self.menu(label, (at.0, at.1 - ui.menu_full_height(&all) - 4.0), items);
+    }
+
     /// Menus and the palette, not the questions that wait for an answer.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn close_menus(&mut self) {
@@ -690,6 +746,9 @@ impl App {
     /// Why a command can't be used now.
     fn why_not(&self, c: Command) -> &'static str {
         match (c, &self.tab().body) {
+            (Command::MoveTab, Body::Settings) => "The settings stay in this window.",
+            (Command::MoveTab, _) => "It is the only tab, so it already has its own window.",
+            (Command::ReopenTab, _) => "You have not closed a tab yet.",
             (Command::SplitPreview, Body::Text(_)) => "Only for Markdown files (.md).",
             (Command::Preview, Body::Text(_)) => "Only for Markdown, table and RTF files.",
             (Command::FollowTail, Body::Text(_)) => "Save the text as a file first.",
@@ -707,7 +766,8 @@ impl App {
             self.collect_files();
         }
         let rows = self.palette_rows(what, "");
-        self.overlay = Some(Overlay::Palette { what, query: String::new(), rows, selected: 0 });
+        let selected = if what == Search::Tabs { self.current } else { first_row(&rows) };
+        self.overlay = Some(Overlay::Palette { what, query: String::new(), rows, selected, fresh: true });
         ui.focus_field("Search");
     }
 
@@ -730,7 +790,7 @@ impl App {
             icon: Some(icon),
             label: p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()),
             note: p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned()),
-            act: Act::Open(p.clone()),
+            act: Some(Act::Open(p.clone())),
         };
         let only_commands = query.strip_prefix('>');
         let q = only_commands.unwrap_or(query).trim();
@@ -751,28 +811,44 @@ impl App {
             Search::Recent => {
                 let mut r = ranked(recent());
                 if q.is_empty() && !self.state.recent.is_empty() {
-                    r.push(Row { icon: Some(Icon::Close), label: "Clear this list".into(), note: "Pinned files stay".into(), act: Act::ClearRecent });
+                    r.push(Row { icon: Some(Icon::Close), ..Row::new("Clear this list", "Pinned files stay", Act::ClearRecent) });
                 }
                 r
             }
-            Search::Theme(i) => ranked(themes::list(&self.themes_dir()).into_iter().map(|(id, name)| Row { icon: None, label: name, note: String::new(), act: Act::Set(i, id) }).collect()),
-            Search::Font(i) => ranked(self.fonts.families().into_iter().map(|f| Row { icon: None, label: f.clone(), note: String::new(), act: Act::Set(i, f) }).collect()),
+            Search::Theme(i) => ranked(themes::list(&self.themes_dir()).into_iter().map(|(id, name)| Row::new(name, "", Act::Set(i, id))).collect()),
+            Search::Font(i) => ranked(self.fonts.families().into_iter().map(|f| Row::new(f.clone(), "", Act::Set(i, f))).collect()),
             Search::All => {
-                let mut rows = Vec::new();
-                if only_commands.is_none() && q.is_empty() {
-                    rows.extend(recent().into_iter().take(5));
-                }
                 let commands = crate::commands::ALL.iter().filter(|c| self.can(**c));
-                rows.extend(ranked(commands.map(|c| Row { icon: Some(Icon::Right), label: c.label().into(), note: self.keys.text(*c), act: Act::Run(*c) }).collect()));
-                if let (None, false, Some(root)) = (only_commands, q.is_empty(), self.folder.root()) {
-                    let files = fuzzy::filter_files(&self.files, q, MAX).into_iter().map(|f| file(&root.join(f), Icon::File));
-                    // A name that fits a file well is more often a file than a command.
-                    let commands = std::mem::replace(&mut rows, files.collect());
-                    let at = rows.len().min(8);
-                    rows.splice(at..at, commands.into_iter().take(6));
+                let mut commands = ranked(commands.map(|c| Row::new(c.label(), self.keys.text(*c), Act::Run(*c))).collect());
+                if only_commands.is_some() {
+                    return commands;
+                }
+                // A name that fits a file well is more often a file than a command.
+                let mut files: Vec<Row> = match self.folder.root() {
+                    _ if q.is_empty() => recent().into_iter().take(5).collect(),
+                    Some(root) => fuzzy::filter_files(&self.files, q, MAX).into_iter().map(|f| file(&root.join(f), Icon::File)).collect(),
+                    None => Vec::new(),
+                };
+                let mut more = Vec::new();
+                if !q.is_empty() && !files.is_empty() {
+                    commands.truncate(6);
+                    if !commands.is_empty() {
+                        more = files.split_off(files.len().min(8));
+                    }
+                }
+                let mut rows = Vec::new();
+                for (name, part) in [(if q.is_empty() { "Recent files" } else { "Files" }, files), ("Commands", commands), ("More files", more)] {
+                    if !part.is_empty() {
+                        rows.push(Row::heading(name));
+                        rows.extend(part);
+                    }
                 }
                 rows
             }
+            Search::Tabs => ranked(self.tabs.iter().enumerate().map(|(i, t)| Row {
+                icon: Some(if i == self.current { Icon::Check } else if t.modified() { Icon::Pencil } else { Icon::File }),
+                ..Row::new(t.title(), t.path.as_deref().and_then(Path::parent).map_or(String::new(), |p| p.to_string_lossy().into_owned()), Act::Go(t.id))
+            }).collect()),
         }
     }
 
@@ -780,6 +856,7 @@ impl App {
         let value = match &what {
             Prompt::Goto => self.tab().text().map_or(String::new(), |d| d.editor.position().0.to_string()),
             Prompt::Rename(p) => p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()),
+            Prompt::Color(_) => format!("#{:06X}", self.theme.colors.accent),
             _ => String::new(),
         };
         self.overlay = Some(Overlay::Prompt { what, value, error: String::new() });
@@ -795,6 +872,15 @@ impl App {
                 let line = name.parse().map_err(|_| "Type a line number.".to_string())?;
                 let ok = self.text_mut().is_some_and(|d| d.editor.goto_line(line));
                 if ok { Ok(()) } else { Err("The line number is beyond the total number of lines.".into()) }
+            }
+            Prompt::Color(i) => {
+                let color = suite_theme::parse_hex(name).ok_or_else(|| format!("Type a color like #{:06X}.", self.theme.colors.accent))?;
+                self.change(|s| {
+                    if let crate::settings::Kind::Color(f) = crate::settings::ITEMS[*i].kind {
+                        *f(s) = format!("#{color:06X}");
+                    }
+                });
+                Ok(())
             }
             Prompt::NewFile(dir) | Prompt::NewFolder(dir) => {
                 good(name)?;
@@ -855,35 +941,57 @@ impl App {
                     _ => {}
                 }
             }
-            Overlay::Palette { what, query, rows, selected } => {
+            Overlay::Palette { what, query, rows, selected, fresh } => {
                 let w = (ui.size.0 - 32.0).min(620.0);
-                let h = (ui.size.1 - 80.0).min(440.0);
+                // As high as its rows need, so few results are not lost in a big box.
+                let need = height::CONTROL + space::S8 * 3.0 + rows.len().max(1) as f32 * ui.mem.row_height();
+                let h = (ui.size.1 - 80.0).min(440.0).min(need);
                 let r = Rect::new((ui.size.0 - w) / 2.0, 48.0, w, h);
                 if (ui.input.pressed && !r.contains(ui.input.mouse)) || ui.take_key(Key::Escape, Mods::default()) {
                     done = Some(Act::Nothing);
                 }
                 ui.panel(r);
                 let mut inner = r.inset(space::S8, space::S8);
+                // Also when a button inside another part of the window opened it.
+                if ui.mem.focus != Some(ui.field_id("Search")) {
+                    ui.focus_field("Search");
+                }
                 let hint = match what {
                     Search::All => "Search files and commands (> for commands only)",
                     Search::Recent => "Search recent files (right-click pins one)",
+                    Search::Tabs => "Search the open tabs",
                     Search::Theme(_) => "Search themes",
                     Search::Font(_) => "Search fonts",
                 };
                 let field = inner.take_top(height::CONTROL);
                 inner.take_top(space::S8);
-                let event = ui.list(inner, "Results", rows.len(), Some(*selected).filter(|s| *s < rows.len()), true, |i| ListRow { icon: rows[i].icon, label: rows[i].label.clone(), note: rows[i].note.clone(), ..ListRow::default() });
+                if std::mem::take(fresh) {
+                    let (id, h) = (ui.id(("list", "Results")), ui.mem.row_height());
+                    ui.mem.scroll.insert(id, 0.0);
+                    ui.scroll_to(id, *selected as f32 * h, h, inner.h);
+                }
+                let event = ui.list(inner, "Results", rows.len(), Some(*selected).filter(|s| *s < rows.len()), true, |i| ListRow {
+                    icon: rows[i].icon,
+                    label: rows[i].label.clone(),
+                    note: rows[i].note.clone(),
+                    heading: rows[i].act.is_none(),
+                    path: matches!(rows[i].act, Some(Act::Open(_) | Act::Go(_))),
+                    ..ListRow::default()
+                });
+                if rows.is_empty() {
+                    ui.label(inner.inset(space::S12, 0.0), "Nothing found.", BODY, ui.theme.colors.text_3);
+                }
                 let changed = ui.text_field(field, "Search", hint, query);
                 match event {
                     Some(ListEvent::Select(i)) => {
                         *selected = i;
                         if ui.input.released {
-                            done = Some(rows[i].act.clone());
+                            done = rows[i].act.clone();
                         }
                     }
-                    Some(ListEvent::Open(i)) => done = Some(rows[i].act.clone()),
+                    Some(ListEvent::Open(i)) => done = rows[i].act.clone(),
                     Some(ListEvent::Menu(i)) => {
-                        if let Act::Open(p) = rows[i].act.clone() {
+                        if let Some(Act::Open(p)) = rows[i].act.clone() {
                             self.act(Act::Pin(p), ui);
                             *rows = self.palette_rows(*what, query);
                         }
@@ -892,14 +1000,24 @@ impl App {
                 }
                 if changed {
                     *rows = self.palette_rows(*what, query);
-                    *selected = 0;
+                    *selected = first_row(rows);
+                    *fresh = true;
                 }
             }
-            Overlay::Dialog { title, text, buttons } => {
-                let w = 440.0;
+            Overlay::Dialog { title, about, text, buttons } => {
+                let w = (ui.measure(title, suite_ui::TITLE, None).0 + 2.0 * space::S24).clamp(440.0, 640.0);
+                let small = if about.is_empty() { 0.0 } else { 28.0 };
                 let (_, th) = ui.measure(text, BODY, Some(w - 2.0 * space::S24));
                 let lines = text.matches('\n').count() as f32 * 4.0;
-                let mut inner = ui.dialog(title, w, th + lines + 132.0);
+                let mut inner = ui.dialog(title, w, th + lines + 132.0 + small);
+                if small > 0.0 {
+                    let line = Rect { h: 18.0, ..inner.take_top(small) };
+                    let shown = ui.text_end(about, SMALL, line.w);
+                    ui.label(line, &shown, SMALL, ui.theme.colors.text_3);
+                    if shown != *about {
+                        ui.tip(line, about);
+                    }
+                }
                 let mut row = inner.take_bottom(height::CONTROL);
                 ui.paragraph(inner, text, BODY, ui.theme.colors.text_2);
                 for (i, (label, act)) in buttons.iter().enumerate().rev() {
@@ -924,6 +1042,7 @@ impl App {
                     Prompt::NewFile(_) => ("New file", "Create"),
                     Prompt::NewFolder(_) => ("New folder", "Create"),
                     Prompt::Rename(_) => ("Rename", "Rename"),
+                    Prompt::Color(_) => ("Your own color", "Use it"),
                 };
                 let mut inner = ui.dialog(title, 360.0, 190.0);
                 let id = ui.field_id("Value");
@@ -1000,12 +1119,11 @@ impl App {
             let r = all.take_top(BAR);
             self.menu_bar(ui, r);
         }
-        if bars && self.settings.status_bar {
-            let r = all.take_bottom(STATUS);
-            self.status_bar(ui, r);
-        }
+        let status = (bars && self.settings.status_bar).then(|| all.take_bottom(STATUS));
         if bars && self.state.pane && self.folder.root().is_some() && all.w > 400.0 {
-            let w = self.state.pane_width.clamp(140.0, all.w - 240.0);
+            // In a small window the text keeps most of the room.
+            let most = if all.w < 700.0 { (all.w * 0.4).max(140.0) } else { all.w - 240.0 };
+            let w = self.state.pane_width.clamp(140.0, most);
             let right = self.settings.pane_side == "right";
             let r = if right { all.take_right(w) } else { all.take_left(w) };
             self.folder_pane(ui, r);
@@ -1017,11 +1135,23 @@ impl App {
             }
         }
         if self.find.open && self.tab().text().is_some() {
-            let r = all.take_top(if self.find.replace { 80.0 } else { 40.0 });
+            let r = all.take_top(self.find_height(all.w));
             self.find_bar(ui, r);
         }
         self.content(ui, all);
+        // After the text: it shows where this event put the caret.
+        if let Some(r) = status {
+            self.status_bar(ui, r);
+        }
         ui.enabled = true;
+        if self.pulled {
+            const NOTE: &str = "Let go to open it in a new window";
+            let (w, h) = (ui.measure(NOTE, BODY, None).0 + space::S24, 32.0);
+            let (x, y) = ui.input.mouse;
+            let b = Rect::new((x + 14.0).min(ui.size.0 - w - 8.0).max(8.0), (y + 14.0).min(ui.size.1 - h - 8.0).max(8.0), w, h);
+            ui.panel(b);
+            ui.label(b.inset(space::S12, 0.0), NOTE, BODY, c.text);
+        }
         // Only what was open before this event: the click that opened it is not for it.
         if overlay {
             self.draw_overlay(ui);
@@ -1046,7 +1176,10 @@ impl App {
                     self.files_of = None;
                     if let Some(Overlay::Palette { what: what @ Search::All, query, .. }) = &self.overlay {
                         let new = self.palette_rows(*what, query);
-                        if let Some(Overlay::Palette { rows, .. }) = &mut self.overlay {
+                        if let Some(Overlay::Palette { rows, selected, .. }) = &mut self.overlay {
+                            // What the user moved to stays chosen; else the best result is.
+                            let old = rows.get(*selected).and_then(|r| r.act.clone()).filter(|_| *selected != first_row(rows));
+                            *selected = old.and_then(|a| new.iter().position(|r| r.act.as_ref() == Some(&a))).unwrap_or(first_row(&new));
                             *rows = new;
                         }
                     }
@@ -1179,6 +1312,7 @@ impl App {
                 }
                 ui.icon(b, icon, 14.0, if red { suite_theme::ink_on(c.error) } else { c.text_2 });
                 ui.node(id, Role::Button, label, b, |n| n.add_action(suite_ui::accesskit::Action::Click));
+                ui.tip(b, label);
                 if a.clicked {
                     if act == WindowAct::Close { self.close_window() } else { self.host.window(act) }
                 }
@@ -1190,10 +1324,16 @@ impl App {
             if ui.icon_button(b, Icon::Menu, "Menu", false) {
                 self.overlay = Some(Overlay::Book { at: (b.x, b.bottom() + 4.0), page: 0, selected: None });
             }
+            ui.tip(b, &self.tip(Command::Menu, "Menu"));
         }
-        let find = r.take_right(36.0).center(30.0, 30.0);
-        if !self.focus_mode && ui.icon_button(find, Icon::Search, "Search files and commands", false) {
+        // In a very narrow window the name of the tab needs the room; the menu has the search too.
+        let search = !self.focus_mode && ui.size.0 >= 420.0;
+        let find = if search { r.take_right(36.0).center(30.0, 30.0) } else { Rect::default() };
+        if search && ui.icon_button(find, Icon::Search, "Search files and commands", false) {
             self.run(Command::Palette, ui);
+        }
+        if search {
+            ui.tip(find, &self.tip(Command::Palette, "Search files and commands"));
         }
         // Some room is always left to move the window by.
         let room = Rect { w: (r.w - 48.0).max(100.0), ..r };
@@ -1205,12 +1345,21 @@ impl App {
             ui.label(Rect { x: room.x + space::S8, w: room.w - space::S8, ..room }, &name, BODY, c.text_2);
             (0.0, None)
         } else {
-            ui.tabs(room, &tabs, self.current)
+            ui.tabs(room, &tabs, self.current, &self.tip(Command::New, "New tab"))
         };
+        self.pulled = false;
         match event {
+            // The only tab takes its window along.
+            Some(TabEvent::Pull(_)) if self.tabs.len() == 1 => {
+                ui.mem.active = None;
+                self.host.window(WindowAct::Drag);
+            }
+            Some(TabEvent::Pull(i)) => self.pulled = self.can_move(i),
+            Some(TabEvent::Out(i)) => self.move_out(self.tabs[i].id, Some(ui.input.mouse)),
             Some(TabEvent::Select(i)) => self.select(i),
             Some(TabEvent::Close(i)) => self.close_tab(self.tabs[i].id),
             Some(TabEvent::New) => self.new_tab(),
+            Some(TabEvent::List) => self.palette(Search::Tabs, ui),
             Some(TabEvent::Move(a, b)) => {
                 let t = self.tabs.remove(a);
                 self.tabs.insert(b, t);
@@ -1223,7 +1372,9 @@ impl App {
                 let on = |l: &str, off| MenuItem { disabled: off, ..MenuItem::new(l, "") };
                 let items = vec![
                     (MenuItem::new("Close tab", ""), Act::CloseTab(t.id)),
+                    (on("Move to a new window", !self.can_move(i)), Act::MoveOut(t.id)),
                     (on("Close other tabs", self.tabs.len() < 2), Act::CloseOthers(t.id)),
+                    (MenuItem { keys: self.keys.text(Command::ReopenTab), ..on("Reopen closed tab", self.closed.is_empty()) }, Act::Run(Command::ReopenTab)),
                     (MenuItem { separate: true, ..on("Copy path", has) }, Act::Copy(path.to_string_lossy().into_owned())),
                     (on("Show in the file manager", has), Act::Reveal(path.clone())),
                     (on("Rename...", has), Act::Ask(Prompt::Rename(path))),
@@ -1243,6 +1394,12 @@ impl App {
             self.host.window(WindowAct::Drag);
         }
         ui.end();
+    }
+
+    /// A tip with the keys of the command.
+    fn tip(&self, c: Command, text: &str) -> String {
+        let keys = self.keys.text(c);
+        if keys.is_empty() { text.into() } else { format!("{text} ({keys})") }
     }
 
     fn bar_at(&self, i: usize, ui: &mut Ui) -> (f32, f32) {
@@ -1280,6 +1437,7 @@ impl App {
         ui.begin("status", Role::Status, "Status bar", r);
         // (name, value, what a click does), from the right.
         let mut parts: Vec<(String, String, Option<Act>)> = Vec::new();
+        let words = self.words(ui);
         let t = self.tab();
         match &t.body {
             Body::Text(d) => {
@@ -1288,6 +1446,7 @@ impl App {
                 parts.push(("Line ends".into(), d.editor.eol_label().into(), Some(Act::Nothing)));
                 parts.push(("Zoom".into(), format!("{}%", t.zoom), Some(Act::Run(Command::ZoomReset))));
                 parts.push(("Position".into(), format!("Ln {line}, Col {col}"), Some(Act::Run(Command::Goto))));
+                parts.extend(words.map(|w| ("Words".into(), w, None)));
             }
             Body::View(v) => parts.extend(v.status().into_iter().rev().map(|(n, v)| (n, v, None))),
             _ => {}
@@ -1296,9 +1455,21 @@ impl App {
         let mut clicked = None;
         for (name, value, act) in &parts {
             x -= ui.measure(value, SMALL, None).0 + space::S16;
-            if x > 60.0 && ui.status(x, r, name, value, act.is_some()).1 {
+            if x <= 60.0 {
+                continue;
+            }
+            let (w, hit) = ui.status(x, r, name, value, act.is_some());
+            if hit {
                 clicked = Some((name.clone(), act.clone(), x));
             }
+            let tip = match name.as_str() {
+                "Encoding" => "How the file stores its letters. Click to change it.".into(),
+                "Line ends" => "How the file marks the end of a line. Click to change it.".into(),
+                "Zoom" => self.tip(Command::ZoomReset, "Back to normal size"),
+                "Position" => self.tip(Command::Goto, "Go to a line"),
+                _ => String::new(),
+            };
+            ui.tip(Rect::new(x, r.y, w, r.h), &tip);
         }
         if let Some((tag, page)) = &self.update {
             let text = format!("Update to {tag}");
@@ -1315,16 +1486,27 @@ impl App {
         match clicked {
             Some((n, _, x)) if n == "Encoding" => {
                 let now = self.tab().text().map(|d| d.encoding);
-                let mut items: Vec<_> = Encoding::ALL.iter().map(|e| (MenuItem { checked: Some(Some(*e) == now), ..MenuItem::new(format!("Save as {}", e.label()), "") }, Act::Encoding(*e))).collect();
+                // The one that fits nearly every file comes first.
+                const ALL: [(Encoding, &str); 5] = [
+                    (Encoding::Utf8, "Works everywhere and has every letter. Best for most files."),
+                    (Encoding::Utf8Bom, "UTF-8 with a mark at the start, for some older Windows programs."),
+                    (Encoding::Utf16Le, "Used by some Windows programs. The file is often larger."),
+                    (Encoding::Utf16Be, "Rare. Only when another program asks for it."),
+                    (Encoding::Ansi, "The old Windows format. Letters of other languages can get lost."),
+                ];
+                let name = |e: Encoding| if e == Encoding::Utf8 { "UTF-8 (best for most files)" } else { e.label() };
+                let mut items = vec![(MenuItem::heading("When you save, write the file as"), Act::Nothing)];
+                items.extend(ALL.map(|(e, hint)| (MenuItem { checked: Some(Some(e) == now), one_of: true, hint: hint.into(), ..MenuItem::new(name(e), "") }, Act::Encoding(e))));
                 if self.tab().path.is_some() {
-                    items.extend(Encoding::ALL.iter().enumerate().map(|(i, e)| (MenuItem { separate: i == 0, ..MenuItem::new(format!("Reopen as {}", e.label()), "") }, Act::Reopen(*e))));
+                    items.push((MenuItem { separate: true, ..MenuItem::heading("Letters look wrong? Read the file again as") }, Act::Nothing));
+                    items.extend(ALL.map(|(e, _)| (MenuItem { hint: format!("Shows the same file, read as {}. The file does not change.", e.label()), ..MenuItem::new(e.label(), "") }, Act::Reopen(e))));
                 }
-                self.menu("Encoding", (x, r.y - 340.0), items);
+                self.menu_above("Encoding", (x, r.y), items, ui);
             }
             Some((n, _, x)) if n == "Line ends" => {
                 let now = self.tab().text().map_or("", |d| d.editor.eol_label());
-                let items = [("Windows (CRLF)", "\r\n"), ("Unix (LF)", "\n"), ("Macintosh (CR)", "\r")];
-                self.menu("Line ends", (x, r.y - 96.0), items.map(|(l, e)| (MenuItem { checked: Some(l == now), ..MenuItem::new(l, "") }, Act::Eol(e))).into());
+                let items = [("Windows (CRLF)", "\r\n", "What Windows programs write."), ("Unix (LF)", "\n", "What macOS, Linux and most code use."), ("Macintosh (CR)", "\r", "Only for very old Mac files.")];
+                self.menu_above("Line ends", (x, r.y), items.map(|(l, e, hint)| (MenuItem { checked: Some(l == now), one_of: true, hint: hint.into(), ..MenuItem::new(l, "") }, Act::Eol(e))).into(), ui);
             }
             Some((_, Some(act), _)) => self.act(act, ui),
             _ => {}

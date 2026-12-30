@@ -35,7 +35,7 @@ fn prop_syntax_spans_strict_invariants_all_languages() {
         syntax::Kind::Json, syntax::Kind::Env, syntax::Kind::Ini, syntax::Kind::Toml,
         syntax::Kind::Properties, syntax::Kind::Yaml, syntax::Kind::Xml,
         syntax::Kind::Python, syntax::Kind::Rust, syntax::Kind::Js, syntax::Kind::CLike,
-        syntax::Kind::Shell, syntax::Kind::Sql, syntax::Kind::Css,
+        syntax::Kind::Shell, syntax::Kind::Sql, syntax::Kind::Css, syntax::Kind::Markdown,
     ];
     let atoms = [
         "\"", "'", "`", "\\\\", "\\u1", "\\u12\"x", "/*", "*/", "//", "#", ";", "!", "--",

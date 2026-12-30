@@ -373,6 +373,15 @@ impl Editor {
         there
     }
 
+    /// In UTF-16 units.
+    pub fn length(&self) -> usize {
+        self.doc.buffer().len()
+    }
+
+    pub fn slice(&self, r: Range<usize>) -> Vec<u16> {
+        self.doc.buffer().slice(r)
+    }
+
     pub fn line_count(&self) -> usize {
         self.doc.buffer().line_count()
     }
@@ -1113,6 +1122,20 @@ impl Editor {
         }
         let from = if shift && grain == Grain::Char { self.doc.anchor()..self.doc.anchor() } else { range };
         self.drag = Some(Drag::Select(from, grain));
+    }
+
+    /// A right click keeps the selection it is on; elsewhere it moves the caret, so Paste goes there.
+    fn right_down(&mut self, x: f32, y: f32) {
+        if x >= self.size.0 - self.bar() || y >= self.view_h() {
+            return;
+        }
+        let (pos, up) = self.pos_at(x, y);
+        let sel = self.doc.sel();
+        if sel.is_empty() || !(sel.start..=sel.end).contains(&pos) {
+            self.goal = None;
+            self.doc.move_to(pos, false);
+            self.doc.upstream = up;
+        }
     }
 
     fn mouse_move(&mut self, x: f32, y: f32) {
