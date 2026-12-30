@@ -1083,7 +1083,7 @@ fn movements_end_where_they_would_without_them() {
         ("new", |t| over(t, "New tab"), |t| t.h.click("New tab"), 300),
         ("close", |t| t.keys("Mod+N"), |t| t.keys("Mod+W"), 300),
         ("switch", |t| t.keys("Mod+N"), |t| { let at = t.tab_at("one.txt"); t.h.mouse_down(at, 1) }, 300),
-        ("hover", |_| {}, |t| over(t, "Maximize"), 300),
+        ("hover", |_| {}, |t| over(t, "Menu"), 300),
         ("press", |t| over(t, "New tab"), |t| { let at = t.h.place("New tab"); t.h.mouse_down(at, 1) }, 300),
         ("menu", |_| {}, |t| t.h.click("Menu"), 300),
         ("search", |_| {}, |t| t.keys("Mod+Shift+P"), 300),
