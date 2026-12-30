@@ -1118,13 +1118,12 @@ fn movements_end_where_they_would_without_them() {
             t.h.idle_there();
             let before = t.h.px.clone();
             then(&mut t);
-            let (mut runs, mut last) = (0, false);
+            let mut runs = 0;
             let mut seen = 0;
             for ms in (0..1200).step_by(12) {
                 t.h.idle_there();
-                let soon = t.h.out.wake.is_some_and(|w| w <= t.h.now + Duration::from_millis(12));
-                // Alone it is the caret or a tip, each at its time.
-                if std::mem::replace(&mut last, soon) && soon {
+                // A movement asks for exactly this step; the caret and tips have times of their own.
+                if t.h.out.wake == Some(t.h.now + Duration::from_millis(12)) {
                     runs += 1;
                     assert!(ms <= *most, "{name}: still moves after {ms} ms");
                 }
