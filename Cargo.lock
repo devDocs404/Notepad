@@ -1446,7 +1446,7 @@ dependencies = [
 
 [[package]]
 name = "notepad"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "calamine",
  "docx-lite",
@@ -1469,7 +1469,7 @@ dependencies = [
 
 [[package]]
 name = "np-desktop"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "accesskit_winit",
  "embed-resource",
@@ -1480,6 +1480,7 @@ dependencies = [
  "suite-platform",
  "suite-theme",
  "suite-ui",
+ "windows-sys 0.61.2",
  "winit",
 ]
 

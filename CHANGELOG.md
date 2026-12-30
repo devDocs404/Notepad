@@ -2,6 +2,12 @@
 
 <!-- Newest on top. Format: `YYYY-MM-DD — version: what changed`. -->
 
+- 2026-12-30 — 0.18.0:
+  - **A new Notepad**: the new design from the preview is now the app itself. Tabs, menu and search share one thin bar, `Ctrl+Shift+P` finds every command and file, the Markdown preview sits beside the text, and Settings is a tab where you can also change every shortcut.
+  - **Everything moves over**: your open tabs, unsaved text, settings, themes and recent files come along at the first start. The old copies stay where they are, so you can go back to 0.17.0.
+  - **Safer updates**: when an installer or Windows closes Notepad, unsaved text is kept, or you are asked.
+  - **Gone from the classic app**: *Page setup*, *Pin to jump list* and the import of Windows Notepad's pinned files. You can still pin files from the taskbar button's list, when Windows is set to show recent files. The Windows 11 snap menu does not open from the maximise button; `Win+Z` does.
+  - **macOS and Linux**: still a preview, the `Notepad-next-…` files.
 - 2026-12-28 — 0.17.0:
   - **Themes**: choose a theme for light and one for dark. *Settings › Theme › New theme from this one* makes a small text file; save it and every open window changes at once. The preview, tables and dialogs follow the theme too.
   - **Settings in a file**: your choices now live in `settings.toml`, easy to copy to another PC. Existing settings are taken over once.

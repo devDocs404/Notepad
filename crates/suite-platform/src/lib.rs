@@ -18,6 +18,8 @@ mod sys;
 
 pub use dialog::Parent;
 pub use print::{print, Print};
+#[cfg(windows)]
+pub use sys::{add_recent, on_end_session, set_app_id, EndSession};
 pub use update::{is_newer, latest_release};
 
 /// Where settings go. The folder may not exist yet.

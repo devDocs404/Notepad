@@ -1,16 +1,16 @@
 # Notepad
 
-Native Win32 text editor and document viewer in Rust for Windows 10/11. Classic Notepad behaviour, Windows 11 look.
+Text editor and document viewer in Rust. Classic Notepad behaviour, own interface. The app is `crates/np-desktop`; `src/` is the classic Win32 app, not shipped since 0.18.
 
 ## Where things are
 | Path | Holds |
 |---|---|
-| `src/main.rs`, `src/app/mod.rs` | Entry, main window, tabs, menus, commands (4,000+ lines) |
+| `src/main.rs`, `src/app/mod.rs` | Classic app: entry, main window, tabs, menus, commands (4,000+ lines) |
 | `src/app/` | `files.rs`, `find.rs`, `folder.rs`, `paint.rs` |
 | `src/chrome.rs`, `status.rs`, `gutter.rs` | Title bar, menu bar, status bar, line numbers |
 | `src/content_dialog.rs`, `dialogs.rs`, `filedlg.rs` | Dialogs, Open/Save |
 | `crates/np-core/` | Everything without windows, for all systems: `text`, `lines`, `encoding`, `json`, `undo`, `session`, `fuzzy` (Quick Open), `filekind` (binary check) |
-| `crates/np-desktop/` | The new app for Windows, macOS and Linux (`notepad-next`): `app` state and layout, `commands` commands, menus and keys, `files` tabs and saving, `folder`, `find`, `settings`, `settings_tab`, `window` the real window, `tests` whole-app tests |
+| `crates/np-desktop/` | The app for Windows, macOS and Linux (built as `notepad-next`, shipped on Windows as `Notepad.exe`): `app` state and layout, `commands` commands, menus and keys, `files` tabs and saving, `folder`, `find`, `settings`, `settings_tab`, `window` the real window, `takeover` tabs and settings of the classic app and the preview, `tests` whole-app tests |
 | `crates/np-editor/` | Its editor widget: `doc` text and undo, `editor` view and input, `editor/access` screen readers, `editor/search` |
 | `crates/np-viewers/` | Its viewers: Markdown, images, PDF, tables, Word, RTF, ZIP. `sys/` per system |
 | `crates/np-core/src/buffer.rs` | Its text buffer for large files |
@@ -29,16 +29,16 @@ Native Win32 text editor and document viewer in Rust for Windows 10/11. Classic 
 | `src/assoc.rs`, `jumplist.rs`, `print.rs`, `update.rs` | Windows integration |
 | `crates/np-core/src/invariants.rs`, `src/perf.rs` | Property tests, speed and allocation guards |
 | `tests/ui/`, `tests/perf/` | PowerShell tests of the real exe (`tests/ui/README.md`) |
-| `installer/`, `scripts/` | Packaging. The new app: `scripts/package-next.ps1`, `packaging/` (macOS, Linux) |
+| `installer/`, `scripts/` | Packaging for Windows; macOS and Linux: `packaging/` |
 | `vendor/suite-tokens/` | Fonts and colour tokens |
 | `docs/PLAN-CROSS-PLATFORM-UI.md` | Plan and state: new UI, themes, macOS and Linux |
 
 ## Commands
-- Build: `cargo build --release`
+- Build the classic app: `cargo build --release`
 - Test: `cargo test --locked`
 - Test the macOS/Linux side of np-core on Windows: `RUSTFLAGS="--cfg np_portable" CARGO_TARGET_DIR=target/portable cargo test -p np-core`
-- The new app: `cargo run --release -p np-desktop -- file.txt`; tests: `cargo test -p np-desktop -p np-editor -p np-viewers -p suite-ui -p suite-platform`; editor speed: `cargo test --release -p np-editor -- --ignored --nocapture`
-- UI test: `cargo build`, then `pwsh tests/ui/smoke.ps1` (other scripts are per feature)
+- The app: `cargo run --release -p np-desktop -- file.txt`; tests: `cargo test -p np-desktop -p np-editor -p np-viewers -p suite-ui -p suite-platform`; editor speed: `cargo test --release -p np-editor -- --ignored --nocapture`
+- UI test of the classic app: `cargo build`, then `pwsh tests/ui/smoke.ps1` (other scripts are per feature)
 - Package: `pwsh scripts/package.ps1`
 
 ## Rules

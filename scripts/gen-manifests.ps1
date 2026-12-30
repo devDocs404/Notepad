@@ -36,7 +36,7 @@ if ($hashes[$arm64Zip]) {
 }
 $scoop = [ordered]@{
   version      = $version
-  description  = "Fast, native Win32 text editor and document viewer rebuilt in Rust, with Windows 11 styling and Markdown preview."
+  description  = "Small, fast text editor and document viewer with tabs, themes and Markdown preview."
   homepage     = $repo
   license      = 'MIT'
   architecture = $scoopArch
@@ -60,6 +60,6 @@ if ($hashes[$arm64Setup]) {
 }
 "# yaml-language-server: `$schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json`nPackageIdentifier: $id`nPackageVersion: $version`nInstallerType: inno`nScope: user`nUpgradeBehavior: install`nReleaseDate: $date`nInstallers:`n$installers`nManifestType: installer`nManifestVersion: 1.6.0" | Set-Content (Join-Path $wingetDir "$id.installer.yaml") -Encoding utf8NoBOM
 
-"# yaml-language-server: `$schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json`nPackageIdentifier: $id`nPackageVersion: $version`nPackageLocale: en-US`nPublisher: devDocs404`nPublisherUrl: $repo`nPublisherSupportUrl: $repo/issues`nPackageName: Notepad`nPackageUrl: $repo`nLicense: MIT`nLicenseUrl: $repo/blob/main/LICENSE`nShortDescription: Fast, native Win32 text editor and document viewer rebuilt in Rust, with Windows 11 styling and Markdown preview.`nTags:`n  - editor`n  - markdown`n  - notepad`n  - rust`n  - text-editor`nManifestType: defaultLocale`nManifestVersion: 1.6.0" | Set-Content (Join-Path $wingetDir "$id.locale.en-US.yaml") -Encoding utf8NoBOM
+"# yaml-language-server: `$schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json`nPackageIdentifier: $id`nPackageVersion: $version`nPackageLocale: en-US`nPublisher: devDocs404`nPublisherUrl: $repo`nPublisherSupportUrl: $repo/issues`nPackageName: Notepad`nPackageUrl: $repo`nLicense: MIT`nLicenseUrl: $repo/blob/main/LICENSE`nShortDescription: Small, fast text editor and document viewer with tabs, themes and Markdown preview.`nTags:`n  - editor`n  - markdown`n  - notepad`n  - rust`n  - text-editor`nManifestType: defaultLocale`nManifestVersion: 1.6.0" | Set-Content (Join-Path $wingetDir "$id.locale.en-US.yaml") -Encoding utf8NoBOM
 
 Write-Output "Generated Scoop and Winget manifests in $OutDir for v$version"

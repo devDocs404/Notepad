@@ -1,6 +1,7 @@
 //! The window: hands events to the app and its pixels to the screen.
 
 use crate::app::{App, Host, WindowAct, NAME, REPO};
+use crate::takeover;
 use np_core::encoding::Encoding;
 use std::cell::RefCell;
 use std::num::NonZeroU32;
@@ -21,15 +22,20 @@ use winit::window::{CursorIcon, ResizeDirection, Theme, Window, WindowId};
 static SANS: &[u8] = include_bytes!("../../../vendor/suite-tokens/fonts/Geist.ttf");
 static MONO: &[u8] = include_bytes!("../../../vendor/suite-tokens/fonts/GeistMono.ttf");
 
-/// Its own folder until it replaces the Windows-only app, so neither disturbs the other.
-const APP_DIR: &str = "devDocs404/Notepad Next";
-const OLD_DIR: &str = "devDocs404/Notepad";
+const APP_DIR: &str = "devDocs404/Notepad";
+/// Of the preview, up to 0.17.
+const PREVIEW_DIR: &str = "devDocs404/Notepad Next";
+/// Must match AppUserModelId in installer/Notepad.iss: the taskbar button and its list hang off it.
+#[cfg(windows)]
+const APP_ID: &str = "devDocs404.Notepad";
 
 /// What comes in beside the window's own events.
 enum Event {
     Access(accesskit_winit::Event),
     #[cfg(target_os = "macos")]
     App(suite_platform::macos::AppEvent),
+    #[cfg(windows)]
+    End(suite_platform::EndSession),
 }
 
 impl From<accesskit_winit::Event> for Event {
@@ -54,6 +60,8 @@ impl Clipboard for Clip {
 struct Shared {
     window: Option<Arc<Window>>,
     close: bool,
+    /// See `App::must_ask`.
+    ask: bool,
 }
 
 struct System(Rc<RefCell<Shared>>);
@@ -126,11 +134,24 @@ impl Host for System {
     fn time_date(&mut self) -> String {
         suite_platform::time_date_text()
     }
+    #[cfg(windows)]
+    fn opened(&mut self, path: &Path) {
+        // Tests and portable use leave the user's own list alone.
+        if !isolated() {
+            let path = path.to_path_buf();
+            std::thread::spawn(move || suite_platform::add_recent(APP_ID, &path));
+        }
+    }
     fn latest(&mut self) -> Option<Receiver<Result<(String, String), String>>> {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(suite_platform::latest_release(REPO, NAME)));
         Some(rx)
     }
+}
+
+#[cfg(windows)]
+fn isolated() -> bool {
+    std::env::var_os("SUITE_CONFIG_DIR").is_some_and(|d| !d.is_empty())
 }
 
 type Surface = softbuffer::Surface<Arc<Window>, Arc<Window>>;
@@ -212,6 +233,7 @@ impl Shell {
             self.caret = (c.x as i32, c.y as i32);
             w.set_ime_cursor_area(PhysicalPosition::new(c.x, c.y), PhysicalSize::new(c.w.max(1.0), c.h));
         }
+        self.shared.borrow_mut().ask = self.app.must_ask();
         let title = self.app.title();
         if title != self.title {
             w.set_title(&title);
@@ -352,6 +374,14 @@ impl ApplicationHandler<Event> for Shell {
         let w = Arc::new(el.create_window(look).expect("a window"));
         let adapter = accesskit_winit::Adapter::with_event_loop_proxy(el, &w, self.proxy.clone());
         w.set_ime_allowed(true);
+        #[cfg(windows)]
+        {
+            let (shared, proxy) = (self.shared.clone(), self.proxy.clone());
+            suite_platform::on_end_session(&*w, move |e| {
+                let _ = proxy.send_event(Event::End(e));
+                !shared.try_borrow().is_ok_and(|s| s.ask)
+            });
+        }
         if self.app.state.maximized {
             w.set_maximized(true);
         }
@@ -383,6 +413,16 @@ impl ApplicationHandler<Event> for Shell {
                 }
                 self.redraw();
                 return self.leave_if_closed(el);
+            }
+            // The user signs out, or an installer needs the program closed.
+            #[cfg(windows)]
+            Event::End(e) => {
+                match e {
+                    suite_platform::EndSession::Asked if self.app.must_ask() => self.app.close_window(),
+                    suite_platform::EndSession::Asked => _ = self.app.save_session(),
+                    suite_platform::EndSession::Now => el.exit(),
+                }
+                return self.redraw();
             }
         };
         let _ = el;
@@ -511,18 +551,6 @@ impl ApplicationHandler<Event> for Shell {
     }
 }
 
-/// The first start takes over what the user chose in the Windows-only app. It only reads there.
-fn adopt(config: &Path, old: &Path) {
-    let file = "settings.toml";
-    if config.join(file).exists() || !old.join(file).exists() || std::fs::create_dir_all(config.join("themes")).is_err() {
-        return;
-    }
-    let _ = std::fs::copy(old.join(file), config.join(file));
-    for t in std::fs::read_dir(old.join("themes")).into_iter().flatten().flatten() {
-        let _ = std::fs::copy(t.path(), config.join("themes").join(t.file_name()));
-    }
-}
-
 pub fn run() {
     let started = Instant::now();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -532,6 +560,10 @@ pub fn run() {
         args.len() < n
     };
     let time = flag(&["--time"]);
+    // The installers up to 0.17 started the classic app this way, without a window.
+    if flag(&["/ImportNotepadPins", "/ImportNotepadRecent"]) {
+        return;
+    }
     let print = cfg!(windows) && flag(&["/p"]);
     let forced = if cfg!(windows) && flag(&["/a"]) {
         Some(Encoding::Ansi)
@@ -545,14 +577,34 @@ pub fn run() {
     let files: Vec<PathBuf> = if args.len() > 1 && !Path::new(&args[0]).exists() && Path::new(&joined).exists() { vec![joined.into()] } else { args.iter().map(PathBuf::from).collect() };
 
     let config = suite_platform::config_dir(APP_DIR);
-    let session = suite_platform::data_dir(APP_DIR).join("session");
-    adopt(&config, &suite_platform::config_dir(OLD_DIR));
+    // The classic app's folder is "session".
+    let session = suite_platform::data_dir(APP_DIR).join("tabs");
     let _ = std::fs::create_dir_all(&session);
+    #[cfg(windows)]
+    if !isolated() {
+        suite_platform::set_app_id(APP_ID);
+    }
     // One window keeps the session; the others ask before they lose text.
     let lock = lock::take(&session.join("lock"));
+    let mut problem = None;
+    if lock.is_some() {
+        if let Err(e) = takeover::settings(&config, &suite_platform::config_dir(PREVIEW_DIR)) {
+            problem = Some(format!("Couldn't take over your settings: {e}"));
+        }
+        for (dir, classic) in [(APP_DIR, true), (PREVIEW_DIR, false)] {
+            match takeover::tabs(&suite_platform::data_dir(dir).join("session"), &session, classic) {
+                Ok(true) => {}
+                Ok(false) => problem = Some("The old Notepad is still open. Close both, then start Notepad again to get its tabs.".into()),
+                Err(e) => problem = Some(format!("Couldn't take over the tabs of the old Notepad: {e}")),
+            }
+        }
+    }
     let shared = Rc::new(RefCell::new(Shared::default()));
     let fonts = Fonts::new(&[SANS, MONO], suite_theme::font::SANS, suite_theme::font::MONO);
     let mut app = App::new(config, lock.is_some().then_some(session), fonts, true, Box::new(System(shared.clone())));
+    if let Some(p) = problem {
+        app.say(p);
+    }
     for f in &files {
         app.open_argument(f, forced);
     }

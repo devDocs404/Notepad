@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::*;
-use windows_core::{implement, Ref, HRESULT, HSTRING, PCWSTR};
+use windows_core::{implement, Interface, Ref, GUID, HRESULT, HSTRING, PCWSTR};
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_UNABLE_TO_MOVE_REPLACEMENT, HANDLE, HGLOBAL, HWND, RECT};
 use windows_sys::Win32::Globalization::{GetDateFormatW, GetTimeFormatW, DATE_SHORTDATE, LOCALE_USER_DEFAULT, TIME_NOSECONDS};
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -133,6 +133,80 @@ pub fn replace_file(new: &Path, target: &Path) -> Result<()> {
         return std::fs::rename(new, target);
     }
     Err(e)
+}
+
+/// The taskbar groups this program's windows, and keeps their recent files, under `id`.
+pub fn set_app_id(id: &str) {
+    unsafe { windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(wide(id).as_ptr()) };
+}
+
+/// Puts a file in the recent list of the taskbar button of `id`. A click there starts this program with it.
+/// As a link, since Windows leaves out a plain path whose type belongs to another program. Takes a few
+/// milliseconds: call it on a thread.
+pub fn add_recent(id: &str, path: &Path) {
+    let _com = Com::new();
+    let _ = recent_link(id, path);
+}
+
+fn recent_link(id: &str, path: &Path) -> windows_core::Result<()> {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::{StructuredStorage::PROPVARIANT, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    const TITLE: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xF29F85E0_4FF9_1068_AB91_08002B27B3D9), pid: 2 };
+    let exe = HSTRING::from(std::env::current_exe().unwrap_or_default().as_os_str());
+    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+    let mut args = std::ffi::OsString::from("\"");
+    args.push(path);
+    args.push("\"");
+    let id = wide(id);
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.SetPath(&exe)?;
+        link.SetArguments(&HSTRING::from(args.as_os_str()))?;
+        link.SetDescription(&HSTRING::from(path.as_os_str()))?;
+        link.SetIconLocation(&exe, 0)?;
+        let store: IPropertyStore = link.cast()?;
+        store.SetValue(&TITLE, &PROPVARIANT::from(name.as_str()))?;
+        store.Commit()?;
+        // SHARDAPPIDINFOLINK: the link, then the id.
+        let info = [link.as_raw().cast_const(), id.as_ptr().cast()];
+        SHAddToRecentDocs(SHARD_APPIDINFOLINK.0 as u32, Some(info.as_ptr().cast()));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndSession {
+    /// The user signs out, or an installer wants to replace the program: may it end?
+    Asked,
+    /// It does. Windows may stop the program at any time after this.
+    Now,
+}
+
+type OnEnd = Box<dyn Fn(EndSession) -> bool>;
+
+/// Tells `f` when Windows wants the program to end. Its answer to `Asked`: true lets it. It is called from
+/// inside the event loop, so it only takes notes. Call this once, on the thread of the window.
+pub fn on_end_session(window: &dyn crate::Parent, f: impl Fn(EndSession) -> bool + 'static) {
+    let Some(raw_window_handle::RawWindowHandle::Win32(h)) = window.window_handle().ok().map(|h| h.as_raw()) else { return };
+    let f: Box<OnEnd> = Box::new(Box::new(f));
+    // Lives as long as the program.
+    unsafe { windows_sys::Win32::UI::Shell::SetWindowSubclass(h.hwnd.get() as HWND, Some(end_proc), 1, Box::into_raw(f) as usize) };
+}
+
+unsafe extern "system" fn end_proc(w: HWND, msg: u32, wp: usize, lp: isize, _: usize, f: usize) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_ENDSESSION, WM_QUERYENDSESSION};
+    let f = &*(f as *const OnEnd);
+    match msg {
+        WM_QUERYENDSESSION => f(EndSession::Asked) as isize,
+        WM_ENDSESSION => {
+            if wp != 0 {
+                f(EndSession::Now);
+            }
+            0
+        }
+        _ => windows_sys::Win32::UI::Shell::DefSubclassProc(w, msg, wp, lp),
+    }
 }
 
 pub fn local_time() -> (u16, u8, u8, u8, u8) {
@@ -379,6 +453,26 @@ unsafe fn advances(hdc: HDC, s: &str) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Uses the real list of recent files, under a made-up id: `cargo test -- --ignored`. Fails when
+    /// Windows is set not to show recent files.
+    #[test]
+    #[ignore]
+    fn a_recent_file_reaches_the_taskbar() {
+        let dir = folder("APPDATA", "").join(r"Microsoft\Windows\Recent\AutomaticDestinations");
+        let list = || std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.path()).collect::<std::collections::HashSet<_>>();
+        let old = list();
+        let file = std::env::temp_dir().join("suite recent ü.txt");
+        std::fs::write(&file, "x").unwrap();
+        let _com = Com::new();
+        recent_link(&format!("Suite.Test.{}", std::process::id()), &file).expect("the link");
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let new: Vec<_> = list().difference(&old).cloned().collect();
+        let name: Vec<u8> = "suite recent ü.txt".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let found = new.iter().filter(|f| std::fs::read(f).unwrap().windows(name.len()).any(|w| w == name)).inspect(|f| std::fs::remove_file(f).unwrap()).count();
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(found, 1);
+    }
 
     /// Draws a page into a picture, as a printer isn't always there.
     #[test]

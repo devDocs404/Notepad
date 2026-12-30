@@ -53,6 +53,8 @@ pub trait Host {
     /// False: cancelled.
     fn print(&mut self, title: &str, text: &str, font: &str, points: f32, wrap: bool) -> Result<bool, String>;
     fn time_date(&mut self) -> String;
+    /// A file was opened or saved: for the system's own list of recent files.
+    fn opened(&mut self, _: &Path) {}
     /// The newest release and its page, asked for in the background.
     fn latest(&mut self) -> Option<Receiver<Result<(String, String), String>>>;
 }

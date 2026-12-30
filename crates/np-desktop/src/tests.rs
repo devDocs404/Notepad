@@ -393,3 +393,85 @@ fn the_wheel_zooms_with_the_main_key() {
         assert_eq!(t.h.app.tab().zoom, zoom);
     }
 }
+
+#[test]
+fn the_first_start_takes_over_the_classic_tabs_once() {
+    use crate::takeover;
+    use np_core::session::{self, Session, TabEntry};
+    let t = Test::new("takeover");
+    let long = t.file("long.txt", "line\n".repeat(500));
+    let (from, to) = (t.dir.join("classic"), t.dir.join("session"));
+    let tab = |buf_id, path: Option<&Path>, has_buffer, line| TabEntry { buf_id, path: path.map(|p| p.to_string_lossy().into_owned()), has_buffer, modified: has_buffer, encoding: 4, sel_start: 2, sel_end: 4, first_visible_line: line, zoom: 120, preview_open: false, split_preview: false, disk_stamp: None };
+    let old = Session { active_tab: 2, next_buf_id: 10, tabs: vec![tab(1, None, true, 0), tab(3, None, false, 0), tab(4, Some(&long), false, 250), tab(9, None, true, 0)] };
+    session::save_manifest(&from, &old).unwrap();
+    session::save_buffer(&from, 1, &"my notes ü".encode_utf16().collect::<Vec<_>>()).unwrap();
+    session::save_buffer(&from, 9, &"more".encode_utf16().collect::<Vec<_>>()).unwrap();
+    let before = std::fs::read(from.join("session.bin")).unwrap();
+    // This window already has a tab with unsaved text: it stays.
+    session::save_manifest(&to, &Session { active_tab: 0, next_buf_id: 5, tabs: vec![tab(4, None, true, 0)] }).unwrap();
+    session::save_buffer(&to, 4, &"mine".encode_utf16().collect::<Vec<_>>()).unwrap();
+
+    // The classic app still runs.
+    let lock = suite_platform::lock::take(&from.join("session.lock")).unwrap();
+    assert!(!takeover::tabs(&from, &to, true).unwrap());
+    drop(lock);
+    assert!(takeover::tabs(&from, &to, true).unwrap());
+    assert!(takeover::tabs(&from, &to, true).unwrap());
+
+    let mut h = start(&t.dir, &t.log);
+    let texts: Vec<String> = h.app.tabs.iter().map(|t| String::from_utf16_lossy(&t.text().unwrap().editor.text())).collect();
+    assert_eq!((texts.len(), texts[0].as_str(), texts[1].as_str(), texts[3].as_str()), (4, "mine", "my notes ü", "more"));
+    assert!(h.app.tabs[1].modified() && !h.app.tabs[2].modified());
+    assert_eq!((h.app.tabs[2].path.as_ref(), h.app.tabs[2].zoom), (Some(&long), 120));
+    let Body::Text(d) = &mut h.app.tabs[2].body else { panic!() };
+    assert!((0.4..0.6).contains(&d.editor.scroll_fraction()), "{}", d.editor.scroll_fraction());
+    // The old session is as it was, for a way back.
+    assert_eq!(std::fs::read(from.join("session.bin")).unwrap(), before);
+    assert!(session::load_buffer(&from, 1).is_some());
+
+    // The user closes it: it doesn't come back.
+    h.app.save_session();
+    assert!(takeover::tabs(&from, &to, true).unwrap());
+    assert_eq!(session::load_manifest(&to).unwrap().tabs.len(), 4);
+}
+
+#[test]
+fn a_session_that_cannot_be_read_is_tried_again() {
+    let t = Test::new("takeover-bad");
+    let (from, to) = (t.dir.join("classic"), t.dir.join("session"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::write(from.join("session.bin"), "RNPS?").unwrap();
+    assert!(crate::takeover::tabs(&from, &to, true).is_err());
+    assert!(!to.join("from-classic").exists());
+    // Nothing to take over at all.
+    assert!(crate::takeover::tabs(&t.dir.join("none"), &to, false).unwrap());
+}
+
+/// Alone in the environment variable: no other test reads it.
+#[cfg(windows)]
+#[test]
+fn the_first_start_takes_over_the_classic_settings() {
+    use crate::settings::{Settings, State};
+    let t = Test::new("takeover-settings");
+    let key = format!(r"Software\devDocs404\NotepadTest-{}", std::process::id());
+    let reg = |args: &[&str]| assert!(std::process::Command::new("reg").args(args).output().unwrap().status.success(), "{args:?}");
+    let full = format!(r"HKCU\{key}");
+    for (name, kind, value) in [("fWrap", "REG_DWORD", "1"), ("fDarkMode", "REG_DWORD", "0"), ("lfFaceName", "REG_SZ", "Consolas"), ("iPointSize", "REG_DWORD", "125"), ("iFolderPaneWidth", "REG_DWORD", "300"), ("FolderRoot", "REG_SZ", r"C:\a b"), ("fFolderRootChosen", "REG_DWORD", "1"), ("RecentFiles", "REG_MULTI_SZ", r"C:\1 ü.txt\0C:\2.txt")] {
+        reg(&["add", &full, "/v", name, "/t", kind, "/d", value, "/f"]);
+    }
+    std::env::set_var("NOTEPAD_KEY", &key);
+    let (config, preview) = (t.dir.join("new"), t.dir.join("preview"));
+    std::fs::create_dir_all(preview.join("themes")).unwrap();
+    std::fs::write(preview.join("themes").join("mine.toml"), "x").unwrap();
+    std::fs::write(preview.join("keys.toml"), "k").unwrap();
+    std::fs::write(preview.join("settings.toml"), "word_wrap = false\n").unwrap();
+    let done = crate::takeover::settings(&config, &preview);
+    reg(&["delete", &full, "/f"]);
+    std::env::remove_var("NOTEPAD_KEY");
+    done.unwrap();
+    let read = |f: &str| std::fs::read_to_string(config.join(f)).unwrap();
+    assert_eq!(Settings::parse(&read("settings.toml")), Settings { wrap: true, mode: "light".into(), face: "Consolas".into(), size: 12.5, ..Settings::default() });
+    let s = State::parse(&read("state.toml"));
+    assert_eq!((s.pane_width, s.folder, s.recent), (300.0, Some(PathBuf::from(r"C:\a b")), vec![PathBuf::from(r"C:\1 ü.txt"), PathBuf::from(r"C:\2.txt")]));
+    assert_eq!((read("keys.toml").as_str(), read("themes/mine.toml").as_str()), ("k", "x"));
+}

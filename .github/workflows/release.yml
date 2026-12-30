@@ -53,18 +53,13 @@ jobs:
           if ($assets.Count -ne 5) { throw "expected 5 release files in dist, found $($assets.Count)" }
           gh release create $env:GITHUB_REF_NAME @assets --title "Notepad $v" --notes-file "$env:RUNNER_TEMP/notes.md" --generate-notes
 
-  # The new app for all systems, as a preview next to the release. It can't hold up the release itself.
+  # The macOS and Linux packages, as a preview next to the release. They can't hold up the release itself.
   next:
     needs: release
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            build: |
-              ./scripts/package-next.ps1 -Arch x64
-              rustup target add aarch64-pc-windows-msvc
-              ./scripts/package-next.ps1 -Arch arm64
           - os: macos-latest
             build: bash packaging/macos/build.sh
           # An old system on purpose: the packages need the glibc that they were built with, or a newer one.

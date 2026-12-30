@@ -16,9 +16,9 @@
 #endif
 #ifndef ExePath
   #if Arch == "arm64"
-    #define ExePath AddBackslash(SourcePath) + "..\target\aarch64-pc-windows-msvc\release\" + AppExe
+    #define ExePath AddBackslash(SourcePath) + "..\target\aarch64-pc-windows-msvc\release\notepad-next.exe"
   #else
-    #define ExePath AddBackslash(SourcePath) + "..\target\release\" + AppExe
+    #define ExePath AddBackslash(SourcePath) + "..\target\x86_64-pc-windows-msvc\release\notepad-next.exe"
   #endif
 #endif
 #ifndef AppVersion
@@ -26,7 +26,7 @@
 #endif
 ; One ProgID for every text type: "Text Document" with the system text icon.
 #define ProgId "devDocs404.Notepad.txt"
-; Must match APP_ID in src/jumplist.rs: the taskbar button and jump list hang off it.
+; Must match APP_ID in crates/np-desktop/src/window.rs: the taskbar button and jump list hang off it.
 #define AppUserModelId "devDocs404.Notepad"
 #define CapKey "Software\devDocs404\Notepad\Capabilities"
 
@@ -73,11 +73,10 @@ OutputBaseFilename={#AppName}-{#AppVersion}-setup
 
 [Tasks]
 Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: importpins; Description: "Bring over the files pinned to Windows Notepad's taskbar jump list"; GroupDescription: "Notepad:"; Check: NotepadPinsNotImported
 Name: editwith; Description: "Add ""Edit with Notepad"" to the right-click menu of every file"; GroupDescription: "Shell:"; Flags: unchecked
 
 [Files]
-Source: "{#ExePath}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ExePath}"; DestDir: "{app}"; DestName: "{#AppExe}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 
 [Icons]
@@ -111,7 +110,7 @@ Root: HKA; Subkey: "Software\devDocs404"; Flags: uninsdeletekeyifempty
 Root: HKA; Subkey: "Software\devDocs404\Notepad"; Flags: uninsdeletekey
 Root: HKA; Subkey: "{#CapKey}"; ValueType: string; ValueName: "ApplicationName"; ValueData: "{#AppName}"
 Root: HKA; Subkey: "{#CapKey}"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\{#AppExe},0"
-Root: HKA; Subkey: "{#CapKey}"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Fast, native Win32 text editor and document viewer rebuilt in Rust."
+Root: HKA; Subkey: "{#CapKey}"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Fast text editor and document viewer."
 Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "{#AppName}"; ValueData: "{#CapKey}"; Flags: uninsdeletevalue
 {#Ext("txt")}
 {#Ext("log")}
@@ -134,22 +133,12 @@ Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueNa
 Root: HKA; Subkey: "Software\Classes\*\shell\devDocs404.Notepad"; ValueType: string; ValueName: ""; ValueData: "Edit with {#AppName}"; Flags: uninsdeletekey; Tasks: editwith
 Root: HKA; Subkey: "Software\Classes\*\shell\devDocs404.Notepad"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#AppExe},0"; Tasks: editwith
 Root: HKA; Subkey: "Software\Classes\*\shell\devDocs404.Notepad\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" ""%1"""; Tasks: editwith
-; Offered once, checked or not: after that the box is gone, so an upgrade (also a
-; silent one, which takes the default tasks) doesn't pin what you declined or unpinned.
-Root: HKCU; Subkey: "Software\devDocs404\Notepad"; ValueType: dword; ValueName: "fNotepadPinsImported"; ValueData: 1; Check: NotepadPinsNotImported
 
 [Run]
-; Notepad's pins go to the user who ran Setup, also when it's elevated for all users.
-Filename: "{app}\{#AppExe}"; Parameters: "/ImportNotepadPins"; StatusMsg: "Bringing over Windows Notepad's pinned files..."; Flags: runhidden waituntilterminated runasoriginaluser; Tasks: importpins
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 Filename: "{code:DefaultAppsUri}"; Description: "Choose {#AppName} as the default app for text files (opens Settings)"; Flags: shellexec nowait postinstall skipifsilent unchecked
 
 [Code]
-function NotepadPinsNotImported: Boolean;
-begin
-  Result := not RegValueExists(HKCU, 'Software\devDocs404\Notepad', 'fNotepadPinsImported');
-end;
-
 // Windows 11 opens Notepad's own page; Windows 10 opens the Default apps list.
 function DefaultAppsUri(Param: String): String;
 begin

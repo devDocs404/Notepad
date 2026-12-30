@@ -162,6 +162,11 @@ impl App {
         self.configure_tabs();
     }
 
+    fn add_recent(&mut self, path: &Path) {
+        self.state.add_recent(path);
+        self.host.opened(path);
+    }
+
     pub(crate) fn new_tab(&mut self) {
         let d = self.doc(&[], Encoding::Utf8);
         self.push(None, Body::Text(Box::new(d)));
@@ -225,7 +230,7 @@ impl App {
 
     /// Opens a file in its own tab: goes to it when it is open, and uses up an empty Untitled tab.
     pub fn open_path(&mut self, path: &Path, forced: Option<Encoding>) {
-        self.state.add_recent(path);
+        self.add_recent(path);
         let same = |t: &Tab| t.path.as_deref().is_some_and(|p| p == path || cfg!(not(target_os = "linux")) && lossy(p).eq_ignore_ascii_case(&lossy(path)));
         if let Some(i) = self.tabs.iter().position(same) {
             self.select(i);
@@ -395,7 +400,7 @@ impl App {
         let t = &mut self.tabs[i];
         t.path = Some(path.into());
         t.stamp = stamp(path);
-        self.state.add_recent(path);
+        self.add_recent(path);
         self.save_state();
         self.save_at = Some(self.now + Duration::from_millis(200));
         self.configure_tabs();
@@ -492,6 +497,11 @@ impl App {
     }
 
     // ------------------------------------------------------------ session
+
+    /// Closing now loses text, unless the user is asked first.
+    pub fn must_ask(&self) -> bool {
+        !self.keeps_session() && self.tabs.iter().any(|t| t.modified() && !self.discarded.contains(&t.id))
+    }
 
     fn keeps_session(&self) -> bool {
         self.settings.restore && self.session.is_some()
@@ -591,7 +601,9 @@ impl App {
                     t.stamp = session::stamp_from_raw(e.disk_stamp);
                 }
                 d.editor.select(e.sel_start as usize..e.sel_end as usize);
-                d.editor.set_scroll_fraction(e.first_visible_line as f32 / 1e6);
+                // Negative: a line, from the classic app.
+                let at = e.first_visible_line as f32;
+                d.editor.set_scroll_fraction(if at < 0.0 { -at / d.editor.line_count() as f32 } else { at / 1e6 });
                 d.show = match (e.preview_open, e.split_preview) {
                     (_, true) => Show::Split,
                     (true, _) => Show::Full,

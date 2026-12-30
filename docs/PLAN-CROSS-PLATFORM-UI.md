@@ -173,13 +173,13 @@ The riskiest part, so it comes early.
 | Images | WIC | System decoders | `image` crate, common formats |
 | CSV, spreadsheets, Word, RTF, ZIP | Shared Rust code | Shared | Shared |
 | Printing | Print dialog | A PDF | A PDF |
-| Packaging | `scripts/package-next.ps1` | `.dmg`, signed if a certificate is set | AppImage and `.deb` |
+| Packaging | `scripts/package.ps1` | `.dmg`, signed if a certificate is set | AppImage and `.deb` |
 
 Before it can replace the current app:
 - Run CI, then try the builds on a real Mac and a real Linux desktop. Decide on the paid Apple account.
 - Print on a printer from Windows (the spooler is off on the PC it was built on).
 - Known gaps: no macOS system menu bar, no snap layout menu on the maximise button, tables of a Word file come after its text, SVG only on Windows, no jump list.
-- Windows switches to the new interface once it passes every behaviour check. The old one is removed one release later.
+- Done for Windows in 0.18.0 (2026-12-30): the new interface is the app, the user chose to switch with the gaps above. The old one is removed one release later.
 
 ### Phase 5: Share it (built 2026-12-27, not released)
 - `suite-theme` and `suite-ui` live in `design-system/rust`; `sync.mjs` copies them to the apps.

@@ -1,4 +1,4 @@
-# Builds the release assets into dist\:
+# Builds the release assets of the app (crates/np-desktop) into dist\:
 #   Notepad-<version>[-arm64]-setup.exe     installer (Inno Setup)
 #   Notepad-<version>[-arm64]-portable.zip  the exe + license, no install
 #   SHA256SUMS.txt
@@ -36,17 +36,13 @@ if (-not (Test-Path $iscc)) {
 }
 
 # ---- build
-$target = if ($Arch -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { $null }
+$target = if ($Arch -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
 if (-not $SkipBuild) {
   $cargo = if (Get-Command cargo -ErrorAction SilentlyContinue) { 'cargo' } else { Join-Path $HOME '.cargo\bin\cargo.exe' }
-  if ($target) {
-    & $cargo build --release --target $target
-  } else {
-    & $cargo build --release
-  }
+  & $cargo build --release --locked -p np-desktop --target $target
   if ($LASTEXITCODE) { throw 'cargo build failed' }
 }
-$exe = if ($target) { Join-Path $root "target\$target\release\Notepad.exe" } else { Join-Path $root 'target\release\Notepad.exe' }
+$exe = Join-Path $root "target\$target\release\notepad-next.exe"
 $exeVersion = (Get-Item $exe).VersionInfo.ProductVersion
 if ($exeVersion -ne $version) { throw "exe says $exeVersion, Cargo.toml says ${version}: rebuild" }
 
@@ -59,7 +55,7 @@ $suffix = if ($Arch -eq 'arm64') { '-arm64' } else { '' }
 $stage = Join-Path $dist "portable-$Arch"
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory $stage | Out-Null
-Copy-Item $exe $stage
+Copy-Item $exe (Join-Path $stage 'Notepad.exe')
 Copy-Item LICENSE (Join-Path $stage 'LICENSE.txt')
 $zip = Join-Path $dist "Notepad-$version$suffix-portable.zip"
 if (Test-Path $zip) { Remove-Item $zip -Force }
@@ -71,5 +67,5 @@ if ($LASTEXITCODE) { throw 'Inno Setup compile failed' }
 
 Get-ChildItem $dist -File | Where-Object Name -ne 'SHA256SUMS.txt' | Sort-Object Name | ForEach-Object {
   "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
-} | Set-Content (Join-Path $dist 'SHA256SUMS.txt') -Encoding utf8NoBOM
+} | Join-String -Separator "`n" -OutputSuffix "`n" | Set-Content (Join-Path $dist 'SHA256SUMS.txt') -Encoding utf8NoBOM -NoNewline
 Get-ChildItem $dist -File | ForEach-Object { '{0,10:N0}  {1}' -f $_.Length, $_.Name }
