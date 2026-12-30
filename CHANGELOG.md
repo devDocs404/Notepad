@@ -2,6 +2,10 @@
 
 <!-- Newest on top. Format: `YYYY-MM-DD — version: what changed`. -->
 
+- 2026-12-30 — 0.19.0:
+  - **One window**: a file you open goes into the Notepad that is already open, as a new tab, and the window comes to the front, also when it was minimized. `Ctrl+Shift+N` still makes a second window. Windows only so far.
+  - **A clearer menu**: one panel with File, Edit, View, Tools and Settings. Choices that are on or off have a checkbox, names are plainer, and the last line explains the item you point at, or why it can't be used now. Rare commands are in `Ctrl+Shift+P`.
+  - **Files that Notepad can't show**, such as programs, music and videos, are fainter in the folder pane, or hidden if you choose so in Settings. They stay out of the search and the recent files. Opening one offers another app or its folder, and its tab goes away when you open the next file.
 - 2026-12-30 — 0.18.0:
   - **A new Notepad**: the new design from the preview is now the app itself. Tabs, menu and search share one thin bar, `Ctrl+Shift+P` finds every command and file, the Markdown preview sits beside the text, and Settings is a tab where you can also change every shortcut.
   - **Everything moves over**: your open tabs, unsaved text, settings, themes and recent files come along at the first start. The old copies stay where they are, so you can go back to 0.17.0.

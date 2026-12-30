@@ -38,7 +38,8 @@ Since 0.18 this is a new app with its own interface. The classic app (up to 0.17
 
 ## Features
 
-- **One thin bar:** Tabs, the menu button and search share the title bar. A classic menu bar is one switch away.
+- **One window:** Files open as tabs in the window that is already open, and it comes to the front. `Ctrl+Shift+N` makes a second window.
+- **One thin bar:** Tabs, the menu button and search share the title bar. The menu is one panel, and its last line explains the item you point at. A classic menu bar is one switch away.
 - **Command palette:** `Ctrl+Shift+P` finds every command and every file of the open folder.
 - **Themes:** Follows the system, or stays light or dark. *New theme file* makes a small text file; save it and the window changes at once. Accent colour, fonts, row height and the sides of the panes are settings too. A `suite/theme.toml` file can colour Shelf, Calculator, Clip and Notepad together.
 - **Your own shortcuts:** Change any key in the Settings tab or in `keys.toml`.
@@ -51,7 +52,7 @@ Since 0.18 this is a new app with its own interface. The classic app (up to 0.17
   - **Programming languages:** Python (`.py`, `.pyw`, `.pyi`), Rust (`.rs`), JavaScript & TypeScript (`.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts`, `.tsx`), C / C++ / C# / Java / Go (`.c`, `.h`, `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.cs`, `.java`, `.go`), Shell & PowerShell (`.sh`, `.bash`, `.zsh`, `.ps1`, `.psm1`, `.psd1`), SQL (`.sql`), and CSS / SCSS (`.css`, `.scss`).
 
 
-- **External changes & log tailing:** Open files detect external disk modifications on window activation and prompt to reload or keep local edits. *View › Follow tail* keeps showing new lines of a log.
+- **External changes & log tailing:** Open files detect external disk modifications on window activation and prompt to reload or keep local edits. *Tools › Follow new lines* keeps showing new lines of a log.
 - **Status bar:** Displays cursor line/column, character count (with selection counts), zoom level, line-ending format, and text encoding.
 - **Encodings & line endings:** Full support for ANSI, UTF-8, UTF-8 with BOM, and UTF-16 LE/BE using Windows 10 Notepad's detection rules. Windows (CRLF), Unix (LF), and classic Mac (CR) line endings are preserved verbatim, including mixed endings within a single file.
 - **`.LOG` journaling:** Files beginning with `.LOG` automatically append a timestamp on open.
@@ -82,7 +83,7 @@ Common documents open in built-in read-only viewers. No browser engine is inside
 | Images (`.png`, `.jpg`, `.bmp`, `.gif`, `.webp`, `.ico`, `.tif`, `.svg`) | The picture, with zoom |
 | ZIP | The list of files in it |
 
-Files that are not text, and very large ones, ask first and offer a hex view.
+Files that Notepad can't show, such as programs and videos, are fainter in the folder pane (or hidden, a choice in Settings). Opening one offers another app or its folder. Very large files ask first.
 
 ### Folder pane
 

@@ -61,6 +61,28 @@ pub fn is_known_binary_ext(path: &str) -> bool {
     )
 }
 
+/// What a file that is not text is, by its name. The second value: another app can open it as a document.
+/// False for programs, which would run, and for what no app is made for.
+pub fn describe(path: &str) -> (&'static str, bool) {
+    let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "exe" | "com" | "scr" | "cpl" | "msi" | "msix" | "appx" | "apk" | "ipa" | "jar" | "deb" | "rpm" | "efi" => ("Program", false),
+        "lnk" => ("Shortcut", false),
+        "dll" | "sys" | "drv" | "ocx" | "so" | "dylib" | "lib" | "a" | "o" | "obj" | "rlib" | "rmeta" | "pdb" | "pyc" | "pyo" | "class" | "wasm" | "node" => ("Part of a program", false),
+        "zip" | "7z" | "rar" | "gz" | "gzip" | "bz2" | "xz" | "zst" | "tar" | "cab" => ("Archive", true),
+        "iso" | "img" | "dmg" => ("Disk image", false),
+        "doc" | "docm" | "dotx" | "docx" | "odt" | "pdf" | "epub" | "mobi" | "one" | "pub" | "vsdx" => ("Document", true),
+        "xlsx" | "xls" | "xlsm" | "xlsb" | "xltx" | "ods" => ("Spreadsheet", true),
+        "pptx" | "ppt" | "pptm" | "odp" => ("Presentation", true),
+        "mp3" | "wav" | "flac" | "ogg" | "oga" | "opus" | "m4a" | "aac" | "wma" | "mid" | "midi" => ("Sound", true),
+        "mp4" | "m4v" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "flv" | "mpg" | "mpeg" | "3gp" => ("Video", true),
+        "ttf" | "otf" | "woff" | "woff2" | "eot" | "fon" => ("Font", true),
+        "sqlite" | "sqlite3" | "db" | "mdb" | "accdb" => ("Database", false),
+        "psd" | "ai" | "indd" | "sketch" | "fig" | "blend" | "fbx" | "glb" | "3ds" => ("Design file", true),
+        _ => ("Data file", false),
+    }
+}
+
 fn is_text_control_u16(u: u16) -> bool {
     matches!(u, 0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x1B)
 }
@@ -181,6 +203,14 @@ mod tests {
         for f in ["main.ts", "notes.txt", "lib.rs", "data.csv", "config.json", "README.md", "run.ps1", "Makefile"] {
             assert!(!is_known_binary_ext(f), "{f} should NOT be known binary");
         }
+    }
+
+    #[test]
+    fn a_program_is_never_offered_to_run() {
+        for f in ["a.EXE", "a.msi", "a.lnk", "a.scr", "a.com", "a.cpl", "a.jar", "a.bat", "a.ps1", "a"] {
+            assert!(!describe(f).1, "{f}");
+        }
+        assert_eq!(describe("C:\\x\\song.MP3"), ("Sound", true));
     }
 
     #[test]

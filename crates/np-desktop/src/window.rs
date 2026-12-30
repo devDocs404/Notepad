@@ -29,6 +29,9 @@ const PREVIEW_DIR: &str = "devDocs404/Notepad Next";
 #[cfg(windows)]
 const APP_ID: &str = "devDocs404.Notepad";
 
+/// Without it, a start goes to the window that is already open.
+const NEW_WINDOW: &str = "--new-window";
+
 /// What comes in beside the window's own events.
 enum Event {
     Access(accesskit_winit::Event),
@@ -36,6 +39,9 @@ enum Event {
     App(suite_platform::macos::AppEvent),
     #[cfg(windows)]
     End(suite_platform::EndSession),
+    /// A later start of the program: what `handed` wrote.
+    #[cfg(windows)]
+    Handed(String),
 }
 
 impl From<accesskit_winit::Event> for Event {
@@ -104,7 +110,7 @@ impl Host for System {
             WindowAct::Close => self.0.borrow_mut().close = true,
             WindowAct::New => {
                 if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe).spawn();
+                    let _ = std::process::Command::new(exe).arg(NEW_WINDOW).spawn();
                 }
             }
         }
@@ -156,8 +162,35 @@ fn isolated() -> bool {
 
 type Surface = softbuffer::Surface<Arc<Window>, Arc<Window>>;
 
+/// The files of this start, for a window that is already open: how to read them, then one path a line.
+#[cfg(windows)]
+fn handed(files: &[PathBuf], forced: Option<Encoding>) -> String {
+    let how = match forced {
+        Some(Encoding::Ansi) => "a",
+        Some(_) => "w",
+        None => "",
+    };
+    let paths = files.iter().map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()).to_string_lossy().into_owned());
+    std::iter::once(how.to_string()).chain(paths).collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(windows)]
+fn unhanded(text: &str) -> (Vec<PathBuf>, Option<Encoding>) {
+    let mut lines = text.split('\n');
+    let forced = match lines.next() {
+        Some("a") => Some(Encoding::Ansi),
+        Some("w") => Some(Encoding::Utf16Le),
+        _ => None,
+    };
+    (lines.filter(|l| !l.is_empty()).map(PathBuf::from).collect(), forced)
+}
+
 struct Shell {
     app: App,
+    /// Which windows belong together: those with the same tabs folder.
+    #[cfg(windows)]
+    id: String,
+
     shared: Rc<RefCell<Shared>>,
     proxy: EventLoopProxy<Event>,
     window: Option<(Arc<Window>, Surface, accesskit_winit::Adapter)>,
@@ -381,6 +414,8 @@ impl ApplicationHandler<Event> for Shell {
                 let _ = proxy.send_event(Event::End(e));
                 !shared.try_borrow().is_ok_and(|s| s.ask)
             });
+            let proxy = self.proxy.clone();
+            suite_platform::on_handed_over(&*w, &self.id, move |text| _ = proxy.send_event(Event::Handed(text)));
         }
         if self.app.state.maximized {
             w.set_maximized(true);
@@ -394,6 +429,8 @@ impl ApplicationHandler<Event> for Shell {
         // Painted before it shows, so it never flashes white.
         self.frame();
         w.set_visible(true);
+        #[cfg(windows)]
+        suite_platform::raise(&*w);
         if self.time {
             println!("first paint {:.1} ms after start", self.started.elapsed().as_secs_f64() * 1e3);
         }
@@ -422,6 +459,12 @@ impl ApplicationHandler<Event> for Shell {
                     suite_platform::EndSession::Asked => _ = self.app.save_session(),
                     suite_platform::EndSession::Now => el.exit(),
                 }
+                return self.redraw();
+            }
+            #[cfg(windows)]
+            Event::Handed(text) => {
+                let (files, forced) = unhanded(&text);
+                self.app.open_from_outside(&files, forced);
                 return self.redraw();
             }
         };
@@ -560,6 +603,7 @@ pub fn run() {
         args.len() < n
     };
     let time = flag(&["--time"]);
+    let new_window = flag(&[NEW_WINDOW]);
     // The installers up to 0.17 started the classic app this way, without a window.
     if flag(&["/ImportNotepadPins", "/ImportNotepadRecent"]) {
         return;
@@ -584,8 +628,28 @@ pub fn run() {
     if !isolated() {
         suite_platform::set_app_id(APP_ID);
     }
+    #[cfg(windows)]
+    let id = session.to_string_lossy().to_lowercase();
     // One window keeps the session; the others ask before they lose text.
-    let lock = lock::take(&session.join("lock"));
+    let take = || lock::take(&session.join("lock"));
+    #[cfg(not(windows))]
+    let (_, lock) = (new_window, take());
+    #[cfg(windows)]
+    let lock = if new_window || print {
+        take()
+    } else {
+        loop {
+            match suite_platform::hand_over(&id, &handed(&files, forced)) {
+                Some(true) => return,
+                Some(false) => break take(),
+                // Several files opened at once start this program several times: the first one's window is on its way.
+                None => match take() {
+                    None if started.elapsed() < Duration::from_secs(3) => std::thread::sleep(Duration::from_millis(20)),
+                    lock => break lock,
+                },
+            }
+        }
+    };
     let mut problem = None;
     if lock.is_some() {
         if let Err(e) = takeover::settings(&config, &suite_platform::config_dir(PREVIEW_DIR)) {
@@ -621,6 +685,8 @@ pub fn run() {
     }
     let mut shell = Shell {
         app,
+        #[cfg(windows)]
+        id,
         shared,
         proxy,
         window: None,
@@ -640,4 +706,17 @@ pub fn run() {
         time,
     };
     el.run_app(&mut shell).expect("the event loop");
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_reach_the_open_window_as_they_were_given() {
+        let files = [PathBuf::from(r"C:\my notes\ü 漢.txt"), PathBuf::from(r"D:\b")];
+        assert_eq!(unhanded(&handed(&files, Some(Encoding::Utf16Le))), (files.to_vec(), Some(Encoding::Utf16Le)));
+        assert_eq!(unhanded(&handed(&[], None)), (vec![], None));
+        assert!(unhanded(&handed(&["a.txt".into()], None)).0[0].is_absolute(), "the open window has another current folder");
+    }
 }

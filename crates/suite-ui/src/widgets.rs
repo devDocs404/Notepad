@@ -14,6 +14,10 @@ pub const BODY: Style = Style::new(Face::Sans, text_size::SM);
 pub const SMALL: Style = Style::new(Face::Sans, text_size::XS);
 pub const TITLE: Style = Style::new(Face::Sans, text_size::LG).weight(600);
 const BAR: f32 = 10.0;
+/// The room of a line between the items of a menu, and of the text below them.
+const MENU_GAP: f32 = 9.0;
+const MENU_FOOT: f32 = 32.0;
+const MENU_HINT_W: f32 = 460.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Look {
@@ -32,6 +36,16 @@ pub struct MenuItem {
     pub disabled: bool,
     /// A line above it.
     pub separate: bool,
+    /// What it does, in plain words. Shows below the menu while the item is chosen.
+    pub hint: String,
+}
+
+/// A page of a `menu_book`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuPage {
+    pub icon: Icon,
+    pub label: String,
+    pub items: Vec<MenuItem>,
 }
 
 impl MenuItem {
@@ -77,6 +91,8 @@ pub struct ListRow {
     pub depth: u32,
     /// Folders: open or closed.
     pub open: Option<bool>,
+    /// Shown fainter: it can't be used here.
+    pub dim: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -507,6 +523,7 @@ impl Ui<'_> {
         let c = self.theme.colors;
         let first = (off / row_h) as usize;
         let last = (((off + r.h) / row_h).ceil() as usize).min(count);
+        let faint = suite_theme::mix(c.text_3, c.bg, 0.45);
         for i in first..last {
             let b = Rect::new(r.x, r.y + i as f32 * row_h - off, r.w - bar, row_h);
             let item = row(i);
@@ -534,7 +551,7 @@ impl Ui<'_> {
                 x += space::S12;
             }
             if let Some(ic) = item.icon {
-                self.icon(Rect::new(x, b.y, 16.0, row_h), ic, 14.0, c.text_2);
+                self.icon(Rect::new(x, b.y, 16.0, row_h), ic, 14.0, if item.dim { faint } else { c.text_2 });
                 x += 22.0;
             }
             let mut right = b.right() - space::S8;
@@ -544,7 +561,7 @@ impl Ui<'_> {
                 self.text(Rect::new(right, b.y, w, row_h), &item.note, SMALL, c.text_3, 1.0);
                 right -= space::S8;
             }
-            self.text(Rect::new(x, b.y, right - x, row_h), &item.label, BODY, if on { c.text } else { c.text_2 }, 0.0);
+            self.text(Rect::new(x, b.y, right - x, row_h), &item.label, BODY, if on { c.text } else if item.dim { faint } else { c.text_2 }, 0.0);
             self.node(rid, Role::ListBoxOption, &item.label, b.and(r), |n| {
                 n.set_selected(on);
                 n.set_position_in_set(i);
@@ -566,17 +583,108 @@ impl Ui<'_> {
     /// A menu that opens at the corner `at` and stays in the window. Draw it last,
     /// with the rest not `enabled`. `selected` is the row the arrow keys are on.
     pub fn menu(&mut self, label: &str, at: (f32, f32), items: &[MenuItem], selected: &mut Option<usize>) -> Option<MenuEvent> {
-        let row_h = self.mem.row_height();
-        const GAP: f32 = 9.0;
+        let foot = if items.iter().any(|i| !i.hint.is_empty()) { MENU_FOOT } else { 0.0 };
+        let w = self.menu_width(items).max(if foot > 0.0 { MENU_HINT_W } else { 0.0 }).min(self.size.0 - 8.0);
+        let h = (self.menu_height(items) + 8.0 + foot).min(self.size.1 - 8.0);
+        let r = self.menu_place(at, w, h);
+        let event = self.menu_keys(r, items, selected);
+        self.panel(r);
+        let id = self.begin(("menu", label), Role::Menu, label, r);
+        let mut view = r;
+        if foot > 0.0 {
+            let f = view.take_bottom(foot);
+            self.menu_foot(f, items, *selected);
+        }
+        let event = self.menu_rows(id, view.inset(4.0, 4.0), items, selected).or(event);
+        self.end();
+        self.out.again |= event.is_some();
+        event
+    }
+
+    /// All menus of an app in one panel: their names stay on the left, the items of `page` are beside them.
+    /// It keeps its size, so nothing moves when another page opens. Left and Right turn the pages.
+    pub fn menu_book(&mut self, label: &str, at: (f32, f32), pages: &[MenuPage], page: &mut usize, selected: &mut Option<usize>) -> Option<MenuEvent> {
+        let row_h = self.mem.row_height().max(30.0);
+        // In a narrow window the icons have to do.
+        let side = if self.size.0 < 520.0 { 44.0 } else { 136.0 };
+        let wide = pages.iter().map(|p| self.menu_width(&p.items)).fold(MENU_HINT_W - side, f32::max);
+        let tall = pages.iter().map(|p| self.menu_height(&p.items)).fold(pages.len() as f32 * row_h, f32::max);
+        let w = (side + wide).min(self.size.0 - 8.0);
+        let h = (tall + 8.0 + MENU_FOOT).min(self.size.1 - 8.0);
+        let r = self.menu_place(at, w, h);
+        *page = (*page).min(pages.len() - 1);
+        let mut event = self.menu_keys(r, &pages[*page].items, selected);
+        if let Some(MenuEvent::Beside(by)) = event {
+            *page = (*page as i32 + by).rem_euclid(pages.len() as i32) as usize;
+            *selected = pages[*page].items.iter().position(|i| !i.disabled);
+            event = None;
+            self.out.again = true;
+        }
+        self.panel(r);
+        self.begin(("menu", label), Role::Menu, label, r);
+        let c = self.theme.colors;
+        let mut view = r;
+        let foot = view.take_bottom(MENU_FOOT);
+        let left = view.take_left(side);
+        self.fill(Rect::new(left.right() - 1.0, left.y + 1.0, 1.0, left.h - 1.0), 0.0, c.border);
+        self.clip(left);
+        let mut names = left.inset(4.0, 4.0);
+        for (i, p) in pages.iter().enumerate() {
+            let b = names.take_top(row_h);
+            let pid = self.id(("page", i));
+            let a = self.interact(pid, b, false);
+            if a.clicked && *page != i {
+                *page = i;
+                *selected = None;
+                self.out.again = true;
+            }
+            let on = *page == i;
+            if on || a.hovered {
+                self.fill(b, self.radius(), if on { c.selection } else { c.surface_2 });
+            }
+            let fg = if on { c.text } else { c.text_2 };
+            self.icon(Rect::new(b.x + 8.0, b.y, 20.0, b.h), p.icon, 15.0, if on { c.accent_text } else { c.text_2 });
+            if side > 60.0 {
+                self.text(Rect::new(b.x + 36.0, b.y, b.w - 40.0, b.h), &p.label, BODY.weight(if on { 600 } else { 400 }), fg, 0.0);
+            }
+            self.node(pid, Role::MenuItem, &p.label, b, |n| {
+                n.add_action(Action::Click);
+                n.set_expanded(on);
+            });
+        }
+        self.unclip();
+        let items = &pages[*page].items;
+        self.menu_foot(foot, items, *selected);
+        let sub = self.begin(("page items", *page), Role::Group, &format!("{} menu", pages[*page].label), view);
+        let event = self.menu_rows(sub, view.inset(4.0, 4.0), items, selected).or(event);
+        self.end();
+        self.end();
+        self.out.again |= event.is_some();
+        event
+    }
+
+    fn menu_width(&mut self, items: &[MenuItem]) -> f32 {
         let mut w: f32 = 180.0;
         for i in items {
             let keys = if i.keys.is_empty() { 0.0 } else { self.measure(&i.keys, SMALL, None).0 + space::S24 };
             w = w.max(self.measure(&i.label, BODY, None).0 + keys + 28.0 + space::S16 + 8.0);
         }
-        let total = items.iter().map(|i| row_h + if i.separate { GAP } else { 0.0 }).sum::<f32>();
-        let h = (total + 8.0).min(self.size.1 - 8.0);
-        let r = Rect::new(at.0.min(self.size.0 - w - 4.0).max(4.0), at.1.min(self.size.1 - h - 4.0).max(4.0), w, h);
-        let mut event = None;
+        w
+    }
+
+    fn menu_height(&self, items: &[MenuItem]) -> f32 {
+        items.iter().map(|i| self.mem.row_height() + if i.separate { MENU_GAP } else { 0.0 }).sum()
+    }
+
+    fn menu_place(&self, at: (f32, f32), w: f32, h: f32) -> Rect {
+        Rect::new(at.0.min(self.size.0 - w - 4.0).max(4.0), at.1.min(self.size.1 - h - 4.0).max(4.0), w, h)
+    }
+
+    /// The keyboard, and a click outside of `r`.
+    fn menu_keys(&mut self, r: Rect, items: &[MenuItem], selected: &mut Option<usize>) -> Option<MenuEvent> {
+        if !self.enabled {
+            return None;
+        }
         let step = |from: Option<usize>, by: i32| {
             let n = items.len() as i32;
             let mut i = from.map_or(if by > 0 { -1 } else { n }, |f| f as i32);
@@ -588,66 +696,93 @@ impl Ui<'_> {
             }
             None
         };
-        if self.enabled {
-            let mut used = true;
-            match self.input.key {
-                Some(Key::Down) => *selected = step(*selected, 1),
-                Some(Key::Up) => *selected = step(*selected, -1),
-                Some(Key::Home) => *selected = step(None, 1),
-                Some(Key::End) => *selected = step(None, -1),
-                Some(Key::Left) => event = Some(MenuEvent::Beside(-1)),
-                Some(Key::Right) => event = Some(MenuEvent::Beside(1)),
-                Some(Key::Escape) => event = Some(MenuEvent::Close),
-                Some(Key::Enter) => event = selected.filter(|&i| !items[i].disabled).map(MenuEvent::Pick),
-                Some(Key::Letter(c)) if self.input.mods == Mods::default() => {
-                    // A letter goes to the next item that starts with it.
-                    let n = items.len();
-                    let from = selected.map_or(0, |s| s + 1);
-                    let hit = (0..n).map(|i| (from + i) % n).find(|&i| !items[i].disabled && items[i].label.to_lowercase().starts_with(c));
-                    *selected = hit.or(*selected);
-                }
-                _ => used = false,
+        let mut event = None;
+        let mut used = true;
+        match self.input.key {
+            Some(Key::Down) => *selected = step(*selected, 1),
+            Some(Key::Up) => *selected = step(*selected, -1),
+            Some(Key::Home) => *selected = step(None, 1),
+            Some(Key::End) => *selected = step(None, -1),
+            Some(Key::Left) => event = Some(MenuEvent::Beside(-1)),
+            Some(Key::Right) => event = Some(MenuEvent::Beside(1)),
+            Some(Key::Escape) => event = Some(MenuEvent::Close),
+            Some(Key::Enter) => event = selected.filter(|&i| !items[i].disabled).map(MenuEvent::Pick),
+            Some(Key::Letter(c)) if self.input.mods == Mods::default() => {
+                // A letter goes to the next item that starts with it.
+                let n = items.len();
+                let from = selected.map_or(0, |s| s + 1);
+                let hit = (0..n).map(|i| (from + i) % n).find(|&i| !items[i].disabled && items[i].label.to_lowercase().starts_with(c));
+                *selected = hit.or(*selected);
             }
-            if used {
-                self.input.key = None;
-                self.input.text.clear();
-                self.out.again = true;
-            }
-            if (self.input.pressed || self.input.right) && !r.contains(self.input.mouse) {
-                event = Some(MenuEvent::Close);
-            }
+            _ => used = false,
         }
-        self.panel(r);
-        let id = self.begin(("menu", label), Role::Menu, label, r);
+        if used {
+            self.input.key = None;
+            self.input.text.clear();
+            self.out.again = true;
+        }
+        if (self.input.pressed || self.input.right) && !r.contains(self.input.mouse) {
+            event = Some(MenuEvent::Close);
+        }
+        event
+    }
+
+    /// What the chosen item does.
+    fn menu_foot(&mut self, r: Rect, items: &[MenuItem], selected: Option<usize>) {
         let c = self.theme.colors;
-        let view = r.inset(4.0, 4.0);
-        let off = self.scroll(id, view, total);
+        self.fill(Rect::new(r.x + 1.0, r.y, r.w - 2.0, 1.0), 0.0, c.border);
+        let hint = selected.and_then(|i| items.get(i)).map_or("", |i| i.hint.as_str());
+        let (text, fg) = if hint.is_empty() { ("Point at an item to see what it does.", c.text_3) } else { (hint, c.text_2) };
+        self.text(r.inset(space::S12, 0.0), text, SMALL, fg, 0.0);
+    }
+
+    fn menu_rows(&mut self, id: Id, view: Rect, items: &[MenuItem], selected: &mut Option<usize>) -> Option<MenuEvent> {
+        let row_h = self.mem.row_height();
+        let c = self.theme.colors;
+        let mut event = None;
+        let off = self.scroll(id, view, self.menu_height(items));
         self.clip(view);
         let mut y = view.y - off;
         for (i, item) in items.iter().enumerate() {
             if item.separate {
                 self.fill(Rect::new(view.x + space::S8, y + 4.0, view.w - space::S16, 1.0), 0.0, c.border);
-                y += GAP;
+                y += MENU_GAP;
             }
             let b = Rect::new(view.x, y, view.w, row_h);
             y += row_h;
             let mid = self.id(i);
+            let over = self.input.moved && self.mouse_in(b);
             let a = if item.disabled { Response::default() } else { self.interact(mid, b, false) };
-            if a.hovered && self.input.moved {
+            // One that can't be used still says why.
+            if (a.hovered && self.input.moved || over && !item.hint.is_empty()) && *selected != Some(i) {
                 *selected = Some(i);
+                self.out.again |= !item.hint.is_empty();
             }
             if a.clicked {
                 event = Some(MenuEvent::Pick(i));
             }
-            if *selected == Some(i) {
+            if *selected == Some(i) && !item.disabled {
                 self.fill(b, self.radius(), if a.held { c.surface_3 } else { c.surface_2 });
             }
-            if item.checked == Some(true) {
-                self.icon(Rect::new(b.x + 4.0, b.y, 20.0, row_h), Icon::Check, 14.0, c.accent_text);
+            let mark = Rect::new(b.x + 4.0, b.y, 20.0, row_h);
+            match item.checked {
+                // Something to switch: an empty box says so while it is off.
+                Some(on) if !item.hint.is_empty() => {
+                    let q = mark.center(14.0, 14.0);
+                    if on {
+                        self.fill(q, 3.0, c.accent);
+                        self.icon(q, Icon::Check, 12.0, c.on_accent);
+                    } else {
+                        self.frame(q, 3.0, if item.disabled { c.border } else { c.border_strong });
+                    }
+                }
+                Some(true) => self.icon(mark, Icon::Check, 14.0, c.accent_text),
+                _ => {}
             }
             let fg = if item.disabled { c.text_3 } else { c.text };
-            self.text(Rect::new(b.x + 28.0, b.y, b.w - 28.0 - space::S8, row_h), &item.label, BODY, fg, 0.0);
-            self.text(Rect::new(b.x + 28.0, b.y, b.w - 28.0 - space::S8, row_h), &item.keys, SMALL, c.text_3, 1.0);
+            let line = Rect::new(b.x + 28.0, b.y, b.w - 28.0 - space::S8, row_h);
+            self.text(line, &item.label, BODY, fg, 0.0);
+            self.text(line, &item.keys, SMALL, c.text_3, 1.0);
             let role = if item.checked.is_some() { Role::MenuItemCheckBox } else { Role::MenuItem };
             self.node(mid, role, &item.label, b, |n| {
                 n.add_action(Action::Click);
@@ -660,11 +795,12 @@ impl Ui<'_> {
                 if !item.keys.is_empty() {
                     n.set_keyboard_shortcut(item.keys.as_str());
                 }
+                if !item.hint.is_empty() {
+                    n.set_description(item.hint.as_str());
+                }
             });
         }
         self.unclip();
-        self.end();
-        self.out.again |= event.is_some();
         event
     }
 

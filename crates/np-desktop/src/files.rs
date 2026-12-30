@@ -9,7 +9,8 @@ use np_editor::Editor;
 use np_viewers::{Markdown, View};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
-use suite_ui::{Id, Look, Rect, Ui, BODY, TITLE};
+use suite_ui::accesskit::Role;
+use suite_ui::{space, Icon, Id, Look, Rect, Ui, BODY, SMALL, TITLE};
 
 const MAX_FILE: u64 = 1 << 30;
 const LARGE: u64 = 10 * 1024 * 1024;
@@ -74,6 +75,15 @@ impl Tab {
 
     pub fn modified(&self) -> bool {
         self.text().is_some_and(|d| d.editor.modified() && !d.read_only)
+    }
+
+    /// An empty Untitled tab that nobody typed in.
+    fn untouched(&self) -> bool {
+        self.path.is_none() && self.text().is_some_and(|d| !d.editor.modified() && d.editor.line_count() <= 1)
+    }
+
+    fn unsupported(&self) -> bool {
+        matches!(self.body, Body::Gate(GateKind::Binary { .. }, _))
     }
 
     pub fn is_markdown(&self) -> bool {
@@ -228,12 +238,29 @@ impl App {
         }
     }
 
+    /// The program was started again while this window is open. No files: the user wants an empty tab.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn open_from_outside(&mut self, files: &[PathBuf], forced: Option<Encoding>) {
+        self.close_menus();
+        if files.is_empty() {
+            match self.tabs.iter().position(Tab::untouched) {
+                Some(i) => self.select(i),
+                None => self.new_tab(),
+            }
+        }
+        for f in files {
+            self.open_argument(f, forced);
+        }
+    }
+
     /// Opens a file in its own tab: goes to it when it is open, and uses up an empty Untitled tab.
     pub fn open_path(&mut self, path: &Path, forced: Option<Encoding>) {
-        self.add_recent(path);
         let same = |t: &Tab| t.path.as_deref().is_some_and(|p| p == path || cfg!(not(target_os = "linux")) && lossy(p).eq_ignore_ascii_case(&lossy(path)));
         if let Some(i) = self.tabs.iter().position(same) {
             self.select(i);
+            if !self.tab().unsupported() {
+                self.add_recent(path);
+            }
             if forced.is_some() && !self.tab().modified() {
                 self.reload(i, forced);
             }
@@ -241,12 +268,16 @@ impl App {
         }
         match self.load(path, forced) {
             Ok(body) => {
-                let untouched = |t: &Tab| t.path.is_none() && t.text().is_some_and(|d| !d.editor.modified() && d.editor.line_count() <= 1);
-                let old = (self.tabs.len() == 1 && untouched(self.tab())).then(|| self.tab().id);
+                // A file that can't be shown leaves nothing behind when the next one opens.
+                let t = self.tab();
+                let old = (t.unsupported() || self.tabs.len() == 1 && t.untouched()).then_some(t.id);
                 self.push(Some(path.into()), body);
                 if let Some(i) = old.and_then(|id| self.index(id)) {
                     self.tabs.remove(i);
-                    self.select(0);
+                    self.select(self.tabs.len() - 1);
+                }
+                if !self.tab().unsupported() {
+                    self.add_recent(path);
                 }
                 self.stamp_log();
             }
@@ -730,46 +761,78 @@ impl App {
         let Some(path) = self.tab().path.clone() else { return };
         let c = ui.theme.colors;
         let binary = kind != GateKind::Large;
-        let mut b = r.center(420.0_f32.min(r.w - 32.0), 180.0);
+        let name = self.tab().title();
+        let (what, document) = filekind::describe(&name);
         let size = filekind::format_size(len);
-        let (title, text) = if binary {
-            ("This is not a text file", format!("{} ({size}) shows as unreadable characters.", self.tab().title()))
-        } else {
-            ("This is a large file", format!("{} is {size}. Opening it can take a moment.", self.tab().title()))
+        let (title, about, text) = match (binary, document) {
+            (true, true) => ("Notepad can't show this file", format!("{what}, {size}"), "Open it in the app that is made for it."),
+            (true, false) => ("Notepad can't show this file", format!("{what}, {size}"), "There is no readable text in it."),
+            _ => ("This is a large file", size, "It can take a moment to open."),
         };
-        ui.label(b.take_top(32.0), title, TITLE, c.text);
-        ui.paragraph(b.take_top(48.0), &text, BODY, c.text_2);
-        b.take_top(16.0);
-        let mut row = b.take_top(32.0);
-        let open = ui.button(row.take_left(120.0), if binary { "Open as text" } else { "Open file" }, Look::Primary);
-        row.take_left(8.0);
-        let hex = binary && ui.button(row.take_left(96.0), "View hex", Look::Normal);
-        if binary {
-            row.take_left(8.0);
+        #[derive(Clone, Copy)]
+        enum Do {
+            External,
+            Reveal,
+            Text,
+            Hex,
         }
-        let close = ui.button(row.take_left(96.0), "Close tab", Look::Normal);
-        let i = self.current;
-        if open {
-            match self.load_text(&path, None) {
-                Ok(b) => self.tabs[i].body = b,
-                Err(e) => self.error(e),
-            }
-        } else if hex {
-            match hex_dump(&path) {
-                Ok(t) => {
-                    let mut d = self.doc(&t.encode_utf16().collect::<Vec<_>>(), Encoding::Utf8);
-                    d.read_only = true;
-                    self.tabs[i].body = Body::Text(Box::new(d));
+        // What helps most comes first; the raw contents are for the few who want them.
+        let show = if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in folder" };
+        let (main, quiet): (&[_], &[_]) = match (binary, document) {
+            (true, true) => (&[("Open in another app", Do::External), (show, Do::Reveal)], &[("Show as text anyway", Do::Text), ("Show the bytes", Do::Hex)]),
+            (true, false) => (&[(show, Do::Reveal)], &[("Show as text anyway", Do::Text), ("Show the bytes", Do::Hex)]),
+            _ => (&[("Open file", Do::Text), (show, Do::Reveal)], &[]),
+        };
+        let mut b = r.center((r.w - 32.0).min(440.0), 268.0_f32.min(r.h));
+        let line = |ui: &mut Ui, r: Rect, text: &str, style, color| {
+            ui.text(r, text, style, color, 0.5);
+            let id = ui.id(("line", text));
+            ui.node(id, Role::Label, text, r, |n| n.set_value(text));
+        };
+        let icon = if what == "Program" { Icon::Program } else { Icon::File };
+        let badge = b.take_top(56.0).center(56.0, 56.0);
+        ui.fill(badge, 14.0, c.surface_2);
+        ui.icon(badge, icon, 28.0, c.text_2);
+        b.take_top(space::S16);
+        line(ui, b.take_top(28.0), title, TITLE, c.text);
+        line(ui, b.take_top(24.0), &name, BODY.weight(500), c.text);
+        line(ui, b.take_top(20.0), &about, SMALL, c.text_3);
+        b.take_top(space::S4);
+        line(ui, b.take_top(24.0), text, BODY, c.text_2);
+        b.take_top(space::S12);
+        let mut picked = None;
+        for (list, first) in [(main, Look::Primary), (quiet, Look::Quiet)] {
+            let widths: Vec<f32> = list.iter().map(|l| ui.measure(l.0, BODY.weight(500), None).0 + space::S32).collect();
+            let all = widths.iter().sum::<f32>() + space::S8 * widths.len().saturating_sub(1) as f32;
+            let mut row = b.take_top(32.0).center(all, 32.0);
+            b.take_top(space::S8);
+            for (i, (label, act)) in list.iter().enumerate() {
+                let look = if i == 0 || first == Look::Quiet { first } else { Look::Normal };
+                if ui.button(row.take_left(widths[i]), label, look) {
+                    picked = Some(*act);
                 }
-                Err(e) => self.error(e.to_string()),
+                row.take_left(space::S8);
             }
-        } else if close {
-            self.close_tab(self.tab().id);
         }
-        if open || hex {
-            self.focus_text = true;
-            self.configure_tabs();
+        let i = self.current;
+        let body = match picked {
+            None => return,
+            Some(Do::External) => return self.act(Act::External(lossy(&path)), ui),
+            Some(Do::Reveal) => return self.act(Act::Reveal(path), ui),
+            Some(Do::Text) => self.load_text(&path, None),
+            Some(Do::Hex) => hex_dump(&path).map_err(|e| e.to_string()).map(|t| {
+                let mut d = self.doc(&t.encode_utf16().collect::<Vec<_>>(), Encoding::Utf8);
+                d.read_only = true;
+                Body::Text(Box::new(d))
+            }),
+        };
+        match body {
+            Ok(b) => self.tabs[i].body = b,
+            Err(e) => self.error(e),
         }
+        self.focus_text = true;
+        self.configure_tabs();
+        ui.out.again = true;
     }
 
     pub(crate) fn format_json(&mut self) {

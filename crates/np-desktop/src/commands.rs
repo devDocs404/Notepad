@@ -2,7 +2,7 @@
 //! use this table, and `keys.toml` changes its keys.
 
 use suite_theme::conf::{self, Value};
-use suite_ui::{Key, Mods};
+use suite_ui::{Icon, Key, Mods};
 
 macro_rules! commands {
     ($($id:ident $name:literal $label:literal $keys:literal;)*) => {
@@ -24,9 +24,9 @@ macro_rules! commands {
 commands! {
     New "file.new" "New tab" "Mod+N Mod+T";
     NewWindow "file.new_window" "New window" "Mod+Shift+N";
-    Open "file.open" "Open..." "Mod+O";
+    Open "file.open" "Open file..." "Mod+O";
     OpenFolder "file.open_folder" "Open folder..." "";
-    Recent "file.recent" "Open recent..." "Mod+R";
+    Recent "file.recent" "Recent files..." "Mod+R";
     Save "file.save" "Save" "Mod+S";
     SaveAs "file.save_as" "Save as..." "Mod+Shift+S";
     SaveAll "file.save_all" "Save all" "Mod+Alt+S";
@@ -45,31 +45,31 @@ commands! {
     FindPrevious "edit.find_previous" "Find previous" "Shift+F3";
     Replace "edit.replace" "Replace..." "Mod+H";
     Goto "edit.goto" "Go to line..." "Mod+G";
-    TimeDate "edit.time_date" "Time and date" "F5";
+    TimeDate "edit.time_date" "Insert time and date" "F5";
     Duplicate "edit.duplicate_line" "Duplicate line" "Mod+D";
     FormatJson "edit.format_json" "Format JSON" "Shift+Alt+F";
     ZoomIn "view.zoom_in" "Zoom in" "Mod+= Mod++";
     ZoomOut "view.zoom_out" "Zoom out" "Mod+-";
-    ZoomReset "view.zoom_reset" "Reset zoom" "Mod+0";
+    ZoomReset "view.zoom_reset" "Normal size" "Mod+0";
     Wrap "view.word_wrap" "Word wrap" "Alt+Z";
     LineNumbers "view.line_numbers" "Line numbers" "";
-    Syntax "view.syntax_colors" "Syntax colors" "";
+    Syntax "view.syntax_colors" "Color the code" "";
     StatusBar "view.status_bar" "Status bar" "";
     MenuBar "view.menu_bar" "Menu bar" "";
     FolderPane "view.folder_pane" "Folder pane" "Mod+B";
     FocusMode "view.focus_mode" "Focus mode" "F11";
     Reveal "view.reveal_file" "Show the file in the folder pane" "";
     Preview "view.preview" "Preview" "Mod+Shift+M";
-    SplitPreview "view.split_preview" "Preview beside the text" "Mod+Alt+M";
-    FollowTail "view.follow_tail" "Follow the end of the file" "";
+    SplitPreview "view.split_preview" "Preview side by side" "Mod+Alt+M";
+    FollowTail "view.follow_tail" "Follow new lines" "";
     NextTab "view.next_tab" "Next tab" "Mod+Tab";
     PreviousTab "view.previous_tab" "Previous tab" "Mod+Shift+Tab";
-    Palette "view.palette" "Commands and files..." "Mod+Shift+P";
+    Palette "view.palette" "Find a command or file..." "Mod+Shift+P";
     Menu "view.menu" "Menu" "F10";
-    Settings "app.settings" "Settings" "Mod+,";
+    Settings "app.settings" "All settings" "Mod+,";
     DarkMode "app.toggle_dark" "Switch between light and dark" "";
     Theme "app.theme" "Choose a theme..." "";
-    NewTheme "app.new_theme" "New theme file" "";
+    NewTheme "app.new_theme" "Make your own theme" "";
     ThemesFolder "app.themes_folder" "Open the themes folder" "";
     SettingsFile "app.settings_file" "Open settings.toml" "";
     KeysFile "app.keys_file" "Open keys.toml" "";
@@ -85,26 +85,67 @@ impl Command {
     }
 }
 
-/// Menus and their commands. None: a line.
-pub const MENUS: &[(&str, &[Option<Command>])] = {
+impl Command {
+    /// What it does, for the line below the menus. Every command in `MENUS` has one.
+    pub fn hint(self) -> &'static str {
+        use Command::*;
+        match self {
+            New => "Starts an empty text in a new tab.",
+            NewWindow => "Opens a second Notepad window.",
+            Open => "Picks one or more files. Each opens in its own tab.",
+            OpenFolder => "Shows all files of a folder at the side.",
+            Recent => "Lists the files you opened last.",
+            Save => "Writes your changes to the file.",
+            SaveAs => "Saves under another name or in another place.",
+            SaveAll => "Saves every tab that has changes.",
+            Print => "Prints this text.",
+            CloseTab => "Closes this file. The others stay open.",
+            CloseWindow => "Closes Notepad.",
+            Undo => "Takes back your last change.",
+            Redo => "Brings back what you undid.",
+            Cut => "Moves the selected text to the clipboard.",
+            Copy => "Copies the selected text to the clipboard.",
+            Paste => "Puts in the text from the clipboard.",
+            Delete => "Removes the selected text.",
+            SelectAll => "Selects the whole text.",
+            Find => "Searches in this text.",
+            Replace => "Searches in this text and replaces what it finds.",
+            Goto => "Jumps to a line by its number.",
+            TimeDate => "Types the current time and date where the cursor is.",
+            Duplicate => "Copies the current line below itself.",
+            FormatJson => "Lays out JSON data so that it is easy to read.",
+            ZoomIn => "Makes the text larger. Ctrl and the mouse wheel do it too.",
+            ZoomOut => "Makes the text smaller.",
+            ZoomReset => "Sets the text back to 100%.",
+            Wrap => "Breaks long lines at the window's edge. The file stays the same.",
+            LineNumbers => "Shows a number beside each line.",
+            Syntax => "Colors keywords, strings and comments in code files.",
+            FolderPane => "Shows the files of the folder at the side.",
+            FocusMode => "Hides everything but the text. F11 brings it back.",
+            Preview => "Shows the finished page or table instead of the plain text.",
+            SplitPreview => "Shows the plain text and the finished page together.",
+            FollowTail => "Keeps showing what other programs add to this file. Good for logs.",
+            Palette => "Type a few letters to find any command, or a file in the folder.",
+            Settings => "Fonts, colors, layout, files and keyboard shortcuts.",
+            Theme => "Picks the colors of the app.",
+            DarkMode => "Changes between light and dark colors.",
+            NewTheme => "Makes a color file that you can edit. The app follows as you save.",
+            Updates => "Asks GitHub whether there is a newer version.",
+            About => "Shows the version.",
+            _ => "",
+        }
+    }
+}
+
+/// Menus and their commands. None: a line. Only what people look for: the palette has the rest.
+pub const MENUS: &[(&str, Icon, &[Option<Command>])] = {
     use Command::*;
     &[
-        ("File", &[Some(New), Some(NewWindow), None, Some(Open), Some(OpenFolder), Some(Recent), None, Some(Save), Some(SaveAs), Some(SaveAll), None, Some(Print), None, Some(CloseTab), Some(CloseWindow)]),
-        (
-            "Edit",
-            &[
-                Some(Undo), Some(Redo), None, Some(Cut), Some(Copy), Some(Paste), Some(Delete), Some(SelectAll), None, Some(Find), Some(FindNext), Some(FindPrevious), Some(Replace), Some(Goto), None, Some(TimeDate), Some(Duplicate),
-                Some(FormatJson),
-            ],
-        ),
-        (
-            "View",
-            &[
-                Some(Palette), None, Some(ZoomIn), Some(ZoomOut), Some(ZoomReset), None, Some(Wrap), Some(LineNumbers), Some(Syntax), Some(StatusBar), Some(MenuBar), None, Some(FocusMode), Some(FolderPane), Some(Reveal), None, Some(Preview),
-                Some(SplitPreview), Some(FollowTail),
-            ],
-        ),
-        ("Settings", &[Some(Settings), Some(Theme), Some(DarkMode), Some(NewTheme), Some(ThemesFolder), None, Some(SettingsFile), Some(KeysFile), None, Some(Updates), Some(About)]),
+        ("File", Icon::File, &[Some(New), Some(NewWindow), None, Some(Open), Some(OpenFolder), Some(Recent), None, Some(Save), Some(SaveAs), Some(SaveAll), None, Some(Print), None, Some(CloseTab), Some(CloseWindow)]),
+        ("Edit", Icon::Pencil, &[Some(Undo), Some(Redo), None, Some(Cut), Some(Copy), Some(Paste), Some(Delete), Some(SelectAll), None, Some(Find), Some(Replace), Some(Goto)]),
+        ("View", Icon::Eye, &[Some(FolderPane), Some(Preview), Some(SplitPreview), Some(FocusMode), None, Some(Wrap), Some(LineNumbers), Some(Syntax), None, Some(ZoomIn), Some(ZoomOut), Some(ZoomReset)]),
+        ("Tools", Icon::Tools, &[Some(Palette), None, Some(TimeDate), Some(Duplicate), Some(FormatJson), None, Some(FollowTail)]),
+        ("Settings", Icon::Settings, &[Some(Settings), None, Some(Theme), Some(DarkMode), Some(NewTheme), None, Some(Updates), Some(About)]),
     ]
 };
 
@@ -242,6 +283,13 @@ mod tests {
         assert_eq!(m.keys.len(), wanted, "a default key does not parse or is used twice");
         for (_, k) in &m.keys {
             assert_eq!(Shortcut::parse(&k.text()), Some(*k));
+        }
+    }
+
+    #[test]
+    fn every_menu_item_is_explained_in_one_line() {
+        for c in MENUS.iter().flat_map(|m| m.2).flatten() {
+            assert!((10..=72).contains(&c.hint().len()), "{}: {}", c.name(), c.hint());
         }
     }
 

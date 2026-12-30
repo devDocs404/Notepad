@@ -237,9 +237,9 @@ fn menus_palette_and_changed_keys_run_commands() {
     assert!(std::fs::read_to_string(t.dir.join("config/settings.toml")).unwrap().contains("word_wrap = true"));
     t.command(Command::MenuBar);
     t.h.click("Edit");
-    assert!(t.h.has("Time and date"));
+    assert!(t.h.has("Undo"));
     t.h.key(Key::Right, Mods::default());
-    assert!(t.h.has("Folder pane") && !t.h.has("Time and date"), "Right opens the menu beside it");
+    assert!(t.h.has("Word wrap") && !t.h.has("Undo"), "Right opens the menu beside it");
     t.h.key(Key::Escape, Mods::default());
     t.keys("Mod+,");
     t.h.click("Search settings");
@@ -272,8 +272,8 @@ fn files_that_are_not_text_ask_first_or_show_in_a_viewer() {
     let mut t = Test::new("kinds");
     let p = t.file("x.bin", b"\0\x01abc\0\0\0\0\0\0\0\0\0\0\0\0");
     t.open(&p);
-    assert!(t.h.has("This is not a text file"));
-    t.h.click("View hex");
+    assert!(t.h.has("Notepad can't show this file"));
+    t.h.click("Show the bytes");
     assert!(t.text().starts_with("00000000  00 01 61 62"));
     t.h.type_text("q");
     assert!(t.text().starts_with("00000000"), "read only");
@@ -474,4 +474,82 @@ fn the_first_start_takes_over_the_classic_settings() {
     let s = State::parse(&read("state.toml"));
     assert_eq!((s.pane_width, s.folder, s.recent), (300.0, Some(PathBuf::from(r"C:\a b")), vec![PathBuf::from(r"C:\1 ü.txt"), PathBuf::from(r"C:\2.txt")]));
     assert_eq!((read("keys.toml").as_str(), read("themes/mine.toml").as_str()), ("k", "x"));
+}
+
+#[test]
+fn files_from_a_second_start_open_as_tabs_here() {
+    let mut t = Test::new("handed");
+    let (a, b) = (t.file("a.txt", "one"), t.file("b.txt", "two"));
+    t.h.app.open_from_outside(std::slice::from_ref(&a), None);
+    t.h.type_text("x");
+    t.h.click("Menu");
+    t.h.app.open_from_outside(&[b, a], None);
+    t.h.idle();
+    assert_eq!(t.h.labels(Role::Tab), ["a.txt", "b.txt"], "nothing opens twice");
+    assert_eq!(t.text(), "xone", "typed text stays");
+    assert!(!t.h.has("Recent files..."), "an open menu doesn't cover the file");
+    // Started without a file: one empty tab, not one more each time.
+    t.h.app.open_from_outside(&[], None);
+    t.h.app.open_from_outside(&[], None);
+    t.h.idle();
+    assert_eq!(t.h.labels(Role::Tab), ["a.txt", "b.txt", "Untitled"]);
+}
+
+#[test]
+fn files_that_cannot_be_shown_stay_out_of_the_way() {
+    let mut t = Test::new("unsupported");
+    let (note, song, tool) = (t.file("a.txt", "a"), t.file("song.mp3", b"\0\0"), t.file("tool.exe", b"MZ\0\0"));
+    t.file("b.txt", "b");
+    t.open(&note);
+    t.open(&song);
+    t.h.click("Open in another app");
+    assert_eq!(t.log.borrow().said, [song.to_string_lossy()]);
+    t.open(&tool);
+    assert!(!t.h.has("Open in another app"), "a program would run");
+    t.h.click("b.txt");
+    assert_eq!(t.h.labels(Role::Tab), ["a.txt", "b.txt"], "looking at one leaves no tab behind");
+    assert!(!t.h.app.state.recent.contains(&song) && !t.h.app.state.recent.contains(&tool));
+    t.h.app.change(|s| s.unsupported = "hide".into());
+    t.h.idle();
+    assert_eq!(t.h.labels(Role::ListBoxOption), ["a.txt", "b.txt"]);
+}
+
+/// Pictures to look at, in the folder NP_PICTURES: `cargo test -p np-desktop pictures -- --ignored`.
+#[test]
+#[ignore]
+fn pictures() {
+    let to = PathBuf::from(std::env::var_os("NP_PICTURES").expect("NP_PICTURES"));
+    let save = |t: &Test, name: &str| {
+        let (w, h) = t.h.size;
+        let mut b = b"BM".to_vec();
+        b.extend([54 + w * h * 4, 0, 54, 40, w, h.wrapping_neg(), 32 << 16 | 1, 0, 0, 0, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()));
+        b.extend(t.h.px.iter().flat_map(|p| p.to_le_bytes()));
+        std::fs::write(to.join(format!("{name}.bmp")), b).unwrap();
+    };
+    for mode in ["dark", "light"] {
+        let mut t = Test::new(&format!("pictures-{mode}"));
+        t.h.app.change(|s| s.mode = mode.into());
+        t.h.theme = (*t.h.app.theme).clone();
+        for f in ["app.exe", "song.mp3", "photo.png", "sheet.csv", "setup.msi"] {
+            t.file(f, b"\0\0\0\0");
+        }
+        let p = t.file("notes.md", "# Notes\n\nSome text to look at.\n\n- one\n- two\n");
+        t.open(&p);
+        t.h.click("Menu");
+        save(&t, &format!("{mode}-menu"));
+        t.h.click("View");
+        t.h.mouse_move(t.h.place("Word wrap"), false);
+        save(&t, &format!("{mode}-view"));
+        t.h.key(Key::Escape, Mods::default());
+        let p = t.dir.join("work").join("setup.msi");
+        t.open(&p);
+        save(&t, &format!("{mode}-gate"));
+        let p = t.dir.join("work").join("song.mp3");
+        t.open(&p);
+        save(&t, &format!("{mode}-song"));
+        t.h.app.settings.menu_bar = true;
+        t.h.idle();
+        t.h.click("File");
+        save(&t, &format!("{mode}-bar"));
+    }
 }

@@ -23,3 +23,6 @@ The first lines were taken from the repo on 2026-12-27.
 - 2026-12-27: The project lives in its own repository with a fresh history, starting at 0.16.0. The old fork is devDocs404/Notepad-old-fork; its history is also in the local branch old-history | it is no longer a fork of RENotepad
 - 2026-12-27: The Linux app may be 9 MB; Windows and macOS stay at 5 MB | Linux has no built-in image decoding and needs X11, Wayland and D-Bus code
 - 2026-12-30: The new app is the Windows Notepad from 0.18.0. It takes over tabs, settings and recent files once and only reads the classic app's data. The classic app stays in `src/` for one release, not shipped | Shelf users got the old look; a way back stays open
+- 2026-12-30: One window: a second start hands its files to the open one, which comes to the front. Only `--new-window` makes another. Windows only so far | files opened from Explorer piled up as windows
+- 2026-12-30: Files that can't be shown are fainter in the folder pane, or hidden by a setting, and not in the palette | they only got in the way
+- 2026-12-30: The menu is one panel with pages instead of menus beside menus, with a line that explains each item. Rare commands are only in the palette and Settings | the old menus were confusing

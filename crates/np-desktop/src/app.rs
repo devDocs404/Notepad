@@ -20,7 +20,7 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime};
 use suite_theme::{App as Suite, Mode, Theme};
 use suite_ui::accesskit::Role;
-use suite_ui::{height, space, Cursor, Face, Fonts, Icon, Key, ListEvent, ListRow, Look, MenuEvent, MenuItem, Mods, Rect, TabEvent, Ui, BODY, SMALL};
+use suite_ui::{height, space, Cursor, Face, Fonts, Icon, Key, ListEvent, ListRow, Look, MenuEvent, MenuItem, MenuPage, Mods, Rect, TabEvent, Ui, BODY, SMALL};
 
 pub const NAME: &str = "Notepad";
 pub const REPO: &str = "devDocs404/Notepad";
@@ -64,8 +64,6 @@ pub trait Host {
 pub enum Act {
     Nothing,
     Run(Command),
-    /// Open one of `MENUS` beside this one.
-    Sub(usize),
     Open(PathBuf),
     Pin(PathBuf),
     ClearRecent,
@@ -123,7 +121,9 @@ struct Row {
 }
 
 enum Overlay {
-    Menu(Vec<Level>),
+    Menu(Level),
+    /// All of `MENUS`, one page at a time.
+    Book { at: (f32, f32), page: usize, selected: Option<usize> },
     Palette { what: Search, query: String, rows: Vec<Row>, selected: usize },
     Dialog { title: String, text: String, buttons: Vec<(String, Act)> },
     Prompt { what: Prompt, value: String, error: String },
@@ -220,6 +220,7 @@ impl App {
         }
         app.fonts.set_family(Face::Sans, &app.settings.ui_font);
         app.fonts.set_family(Face::Mono, &app.settings.face);
+        app.folder.hide_unsupported = app.settings.unsupported == "hide";
         app.refresh_theme();
         app.restore_session();
         if app.tabs.is_empty() {
@@ -321,7 +322,8 @@ impl App {
                 }
             }
         }
-        if self.settings.show_hidden != old.show_hidden {
+        self.folder.hide_unsupported = self.settings.unsupported == "hide";
+        if self.settings.show_hidden != old.show_hidden || self.settings.unsupported != old.unsupported {
             self.folder.refresh(self.settings.show_hidden);
         }
         self.refresh_theme();
@@ -496,7 +498,7 @@ impl App {
             NextTab => self.select((self.current + 1) % self.tabs.len()),
             PreviousTab => self.select((self.current + self.tabs.len() - 1) % self.tabs.len()),
             Palette => self.palette(Search::All, ui),
-            Menu => self.main_menu((space::S8, TOP)),
+            Menu => self.overlay = Some(Overlay::Book { at: (space::S8, TOP), page: 0, selected: Some(0) }),
             Command::Settings => self.open_settings(),
             DarkMode => {
                 let to = if self.theme.mode == Mode::Dark { "light" } else { "dark" };
@@ -551,7 +553,7 @@ impl App {
     pub(crate) fn act(&mut self, a: Act, ui: &mut Ui) {
         ui.out.again = true;
         match a {
-            Act::Nothing | Act::Sub(_) => {}
+            Act::Nothing => {}
             Act::Run(c) => self.run(c, ui),
             Act::Open(p) => self.open_path(&p, None),
             Act::Pin(p) => {
@@ -656,33 +658,48 @@ impl App {
     }
 
     pub(crate) fn menu(&mut self, label: &str, at: (f32, f32), items: Vec<(MenuItem, Act)>) {
-        self.overlay = Some(Overlay::Menu(vec![Level { label: label.into(), at, items, selected: None, bar: None }]));
+        self.overlay = Some(Overlay::Menu(Level { label: label.into(), at, items, selected: None, bar: None }));
     }
 
-    fn menu_of(&self, m: usize, at: (f32, f32)) -> Level {
-        let (label, list) = MENUS[m];
+    /// Menus and the palette, not the questions that wait for an answer.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn close_menus(&mut self) {
+        if matches!(self.overlay, Some(Overlay::Menu(_) | Overlay::Book { .. } | Overlay::Palette { .. })) {
+            self.close_overlay();
+        }
+    }
+
+    fn menu_items(&self, m: usize) -> Vec<(MenuItem, Act)> {
         let mut items = Vec::new();
         let mut line = false;
-        for c in list {
+        for c in MENUS[m].2 {
             match c {
                 None => line = true,
                 Some(c) => {
                     let mut i = MenuItem::new(c.label(), self.keys.text(*c));
                     (i.checked, i.disabled, i.separate) = (self.checked(*c), !self.can(*c), line);
+                    i.hint = if i.disabled { self.why_not(*c) } else { c.hint() }.into();
                     items.push((i, Act::Run(*c)));
                     line = false;
                 }
             }
         }
-        Level { label: label.into(), at, items, selected: None, bar: Some(m) }
+        items
     }
 
-    fn main_menu(&mut self, at: (f32, f32)) {
-        let mut items: Vec<_> = MENUS.iter().enumerate().map(|(i, m)| (MenuItem::new(m.0, "\u{203A}"), Act::Sub(i))).collect();
-        for c in [Command::Palette, Command::CloseWindow] {
-            items.push((MenuItem { separate: c == Command::Palette, ..MenuItem::new(c.label(), self.keys.text(c)) }, Act::Run(c)));
+    /// Why a command can't be used now.
+    fn why_not(&self, c: Command) -> &'static str {
+        match (c, &self.tab().body) {
+            (Command::SplitPreview, Body::Text(_)) => "Only for Markdown files (.md).",
+            (Command::Preview, Body::Text(_)) => "Only for Markdown, table and RTF files.",
+            (Command::FollowTail, Body::Text(_)) => "Save the text as a file first.",
+            (_, Body::Text(d)) if d.read_only => "This view can't be changed.",
+            _ => "Only while a text is open in this tab.",
         }
-        self.overlay = Some(Overlay::Menu(vec![Level { label: "Menu".into(), at, items, selected: Some(0), bar: None }]));
+    }
+
+    fn menu_of(&self, m: usize, at: (f32, f32)) -> Level {
+        Level { label: MENUS[m].0.into(), at, items: self.menu_items(m), selected: None, bar: Some(m) }
     }
 
     pub(crate) fn palette(&mut self, what: Search, ui: &mut Ui) {
@@ -699,7 +716,11 @@ impl App {
         let Some(root) = self.folder.root().map(Path::to_path_buf) else { return };
         let (tx, rx) = std::sync::mpsc::channel();
         let hidden = self.settings.show_hidden;
-        std::thread::spawn(move || tx.send(fuzzy::collect_files(&root, hidden, 50_000)));
+        std::thread::spawn(move || {
+            let mut files = fuzzy::collect_files(&root, hidden, 50_000);
+            files.retain(|f| !crate::folder::unsupported(f));
+            tx.send(files)
+        });
         self.files_of = Some(rx);
     }
 
@@ -809,43 +830,29 @@ impl App {
         let Some(mut o) = self.overlay.take() else { return };
         let mut done: Option<Act> = None;
         match &mut o {
-            Overlay::Menu(levels) => {
-                let n = levels.len();
-                let mut event = None;
-                for (i, l) in levels.iter_mut().enumerate() {
-                    ui.enabled = i + 1 == n;
-                    let items: Vec<MenuItem> = l.items.iter().map(|i| i.0.clone()).collect();
-                    event = ui.menu(&l.label, l.at, &items, &mut l.selected);
-                }
-                ui.enabled = true;
-                let top = &levels[n - 1];
-                let sub = |i: usize| match top.items[i].1 {
-                    Act::Sub(m) => Some(m),
-                    _ => None,
-                };
-                let open = match event {
-                    Some(MenuEvent::Pick(i)) => sub(i).or_else(|| { done = Some(top.items[i].1.clone()); None }),
-                    Some(MenuEvent::Close) if n > 1 && ui.input.key.is_none() && !ui.input.pressed => { levels.pop(); None }
-                    Some(MenuEvent::Close) => { done = Some(Act::Nothing); None }
-                    Some(MenuEvent::Beside(1)) if top.selected.and_then(sub).is_some() => top.selected.and_then(sub),
+            Overlay::Menu(l) => {
+                let items: Vec<MenuItem> = l.items.iter().map(|i| i.0.clone()).collect();
+                match ui.menu(&l.label, l.at, &items, &mut l.selected) {
+                    Some(MenuEvent::Pick(i)) => done = Some(l.items[i].1.clone()),
+                    Some(MenuEvent::Close) => done = Some(Act::Nothing),
                     Some(MenuEvent::Beside(d)) => {
-                        if n > 1 && d < 0 {
-                            levels.pop();
-                        } else if let (1, Some(b)) = (n, top.bar) {
+                        if let Some(b) = l.bar {
                             let to = (b as i32 + d).rem_euclid(MENUS.len() as i32) as usize;
                             let at = self.bar_at(to, ui);
-                            levels[0] = self.menu_of(to, at);
-                            levels[0].selected = Some(0);
+                            *l = self.menu_of(to, at);
+                            l.selected = l.items.iter().position(|i| !i.0.disabled);
                         }
-                        None
                     }
-                    None => None,
-                };
-                if let Some(m) = open {
-                    let at = (levels[n - 1].at.0 + 184.0, levels[n - 1].at.1 + m as f32 * height::COMPACT);
-                    let mut l = self.menu_of(m, at);
-                    l.selected = if ui.input.released { None } else { Some(0) };
-                    levels.push(l);
+                    None => {}
+                }
+            }
+            Overlay::Book { at, page, selected } => {
+                let acts: Vec<Vec<(MenuItem, Act)>> = (0..MENUS.len()).map(|m| self.menu_items(m)).collect();
+                let pages: Vec<MenuPage> = MENUS.iter().zip(&acts).map(|(m, a)| MenuPage { icon: m.1, label: m.0.into(), items: a.iter().map(|i| i.0.clone()).collect() }).collect();
+                match ui.menu_book("Menu", *at, &pages, page, selected) {
+                    Some(MenuEvent::Pick(i)) => done = Some(acts[*page][i].1.clone()),
+                    Some(MenuEvent::Close) => done = Some(Act::Nothing),
+                    _ => {}
                 }
             }
             Overlay::Palette { what, query, rows, selected } => {
@@ -1181,7 +1188,7 @@ impl App {
         if !self.settings.menu_bar {
             let b = r.take_left(36.0).center(30.0, 30.0);
             if ui.icon_button(b, Icon::Menu, "Menu", false) {
-                self.main_menu((b.x, b.bottom() + 4.0));
+                self.overlay = Some(Overlay::Book { at: (b.x, b.bottom() + 4.0), page: 0, selected: None });
             }
         }
         let find = r.take_right(36.0).center(30.0, 30.0);
@@ -1260,7 +1267,7 @@ impl App {
             ui.text(b, m.0, BODY, c.text, 0.5);
             ui.node(id, Role::MenuItem, m.0, b, |n| n.add_action(suite_ui::accesskit::Action::Click));
             if a.clicked {
-                self.overlay = Some(Overlay::Menu(vec![self.menu_of(i, at)]));
+                self.overlay = Some(Overlay::Menu(self.menu_of(i, at)));
             }
         }
         ui.end();

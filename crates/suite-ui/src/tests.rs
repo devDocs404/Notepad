@@ -150,3 +150,39 @@ fn a_password_shows_to_nobody() {
     let node = h.out.tree.iter().find(|n| n.1.label() == Some("Password")).unwrap();
     assert!(!node.1.value().unwrap().contains('s'));
 }
+
+struct Book {
+    page: usize,
+    at: Option<usize>,
+    events: Vec<MenuEvent>,
+}
+
+#[test]
+fn a_menu_book_turns_its_pages_and_explains_the_items() {
+    fn run(b: &mut Book, ui: &mut Ui) {
+        let item = |l: &str, hint: &str, disabled| MenuItem { hint: hint.into(), disabled, ..MenuItem::new(l, "") };
+        let pages = [
+            MenuPage { icon: Icon::File, label: "File".into(), items: vec![item("New", "Starts a text", false), item("Save", "Needs a text", true)] },
+            MenuPage { icon: Icon::Eye, label: "View".into(), items: vec![MenuItem { checked: Some(false), ..item("Wrap", "Folds lines", false) }] },
+        ];
+        if let Some(e) = ui.menu_book("Menu", (10.0, 10.0), &pages, &mut b.page, &mut b.at) {
+            b.events.push(e);
+        }
+    }
+    let theme = Theme::builtin(App::Notepad, Mode::Dark);
+    let mut h = Harness::new(Book { page: 0, at: None, events: vec![] }, Fonts::new(&[SANS], "Geist", "Geist"), theme, (640, 320), run);
+    h.click("Save");
+    assert!(h.app.events.is_empty(), "disabled");
+    h.mouse_move(h.place("Save"), false);
+    assert_eq!(h.app.at, Some(1), "but it says why");
+    h.click("View");
+    assert!(h.has("Wrap") && !h.has("New") && h.app.events.is_empty());
+    h.key(Key::Left, Mods::default());
+    h.key(Key::Enter, Mods::default());
+    h.click_at((600.0, 300.0));
+    assert_eq!(h.app.events, [MenuEvent::Pick(0), MenuEvent::Close]);
+    h.size = (360, 240);
+    h.idle();
+    h.click("View");
+    assert!(h.has("Wrap"), "a small window has room for it too");
+}

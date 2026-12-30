@@ -1,6 +1,6 @@
 [package]
 name = "notepad"
-version = "0.18.0"
+version = "0.19.0"
 edition = "2021"
 authors = ["devDocs404"]
 description = "Notepad: Fast, native Win32 text editor and document viewer rebuilt in Rust, with Windows 11 styling and Markdown preview. Dark by default."

@@ -32,6 +32,8 @@ pub struct Settings {
     pub syntax: bool,
     pub format_json: bool,
     pub show_hidden: bool,
+    /// Files that can't be shown, in the folder pane: dim or hide.
+    pub unsupported: String,
     pub restore: bool,
     pub check_updates: bool,
 }
@@ -59,6 +61,7 @@ impl Default for Settings {
             syntax: true,
             format_json: true,
             show_hidden: false,
+            unsupported: "dim".into(),
             restore: true,
             check_updates: true,
         }
@@ -98,7 +101,7 @@ const FILES: &str = "Files";
 pub const ITEMS: &[Item] = &[
     item("", "word_wrap", TEXT, "Word wrap", Kind::Switch(|s| &mut s.wrap)),
     item("", "line_numbers", TEXT, "Line numbers", Kind::Switch(|s| &mut s.line_numbers)),
-    item("", "syntax_colors", TEXT, "Syntax colors", Kind::Switch(|s| &mut s.syntax)),
+    item("", "syntax_colors", TEXT, "Color the code", Kind::Switch(|s| &mut s.syntax)),
     item("font", "face", TEXT, "Font", Kind::Font(|s| &mut s.face)),
     item("font", "size", TEXT, "Font size", Kind::Number(|s| &mut s.size, 5.0, 72.0)),
     item("font", "line_height", TEXT, "Line height", Kind::Number(|s| &mut s.line_height, 1.0, 2.5)),
@@ -117,6 +120,7 @@ pub const ITEMS: &[Item] = &[
     item("", "restore_session", FILES, "Reopen tabs and unsaved text at the next start", Kind::Switch(|s| &mut s.restore)),
     item("", "format_json", FILES, "Format minified JSON when it opens", Kind::Switch(|s| &mut s.format_json)),
     item("", "show_hidden_files", FILES, "Show hidden files in the folder pane", Kind::Switch(|s| &mut s.show_hidden)),
+    item("", "unsupported_files", FILES, "Files that Notepad can't show, in the folder pane", Kind::Choice(&[("dim", "Show them fainter"), ("hide", "Hide them")], |s| &mut s.unsupported)),
     item("", "check_updates", FILES, "Look for updates at the start", Kind::Switch(|s| &mut s.check_updates)),
 ];
 

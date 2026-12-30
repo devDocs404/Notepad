@@ -209,6 +209,109 @@ unsafe extern "system" fn end_proc(w: HWND, msg: u32, wp: usize, lp: isize, _: u
     }
 }
 
+// ---------------------------------------------------------------- one window for all files
+
+/// Marks our own kind of WM_COPYDATA.
+const HANDED: usize = 0x5355_4954;
+const HANDED_MAX: u32 = 1 << 20;
+
+/// The window property that says which program and profile a window belongs to.
+fn mark(id: &str) -> Vec<u16> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    id.hash(&mut h);
+    wide(format!("suite-window-{:016x}", h.finish()))
+}
+
+/// Lets a later start of the program hand its files to this window: `f` gets the text of `hand_over` with the
+/// same `id`, and the window comes to the front. `f` is called from inside the event loop, so it only takes
+/// notes. Call this once, on the thread of the window.
+pub fn on_handed_over(window: &dyn crate::Parent, id: &str, f: impl Fn(String) + 'static) {
+    let Some(w) = hwnd(window) else { return };
+    let f: Box<OnHanded> = Box::new(Box::new(f));
+    // Lives as long as the program.
+    unsafe {
+        windows_sys::Win32::UI::Shell::SetWindowSubclass(w, Some(handed_proc), 2, Box::into_raw(f) as usize);
+        windows_sys::Win32::UI::WindowsAndMessaging::SetPropW(w, mark(id).as_ptr(), 1 as HANDLE);
+    }
+}
+
+type OnHanded = Box<dyn Fn(String)>;
+
+unsafe extern "system" fn handed_proc(w: HWND, msg: u32, wp: usize, lp: isize, _: usize, f: usize) -> isize {
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+    if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_COPYDATA && lp != 0 {
+        let d = &*(lp as *const COPYDATASTRUCT);
+        if d.dwData == HANDED && d.cbData <= HANDED_MAX && (d.cbData == 0 || !d.lpData.is_null()) {
+            let bytes = if d.cbData == 0 { &[] } else { std::slice::from_raw_parts(d.lpData.cast::<u8>(), d.cbData as usize) };
+            (*(f as *const OnHanded))(String::from_utf8_lossy(bytes).into_owned());
+            to_front(w);
+            return 1;
+        }
+    }
+    windows_sys::Win32::UI::Shell::DefSubclassProc(w, msg, wp, lp)
+}
+
+/// Gives `text` to the window of `id` that was used last. None: there is no such window. False: it did not
+/// take it, such as one that runs as administrator.
+pub fn hand_over(id: &str, text: &str) -> Option<bool> {
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, EnumWindows, GetPropW, GetWindowThreadProcessId, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_COPYDATA};
+    struct Search(Vec<u16>, HWND);
+    // Windows lists the top one first.
+    unsafe extern "system" fn each(w: HWND, s: isize) -> i32 {
+        let s = &mut *(s as *mut Search);
+        if GetPropW(w, s.0.as_ptr()).is_null() {
+            return 1;
+        }
+        s.1 = w;
+        0
+    }
+    let mut s = Search(mark(id), null_mut());
+    unsafe {
+        EnumWindows(Some(each), &raw mut s as isize);
+        if s.1.is_null() {
+            return None;
+        }
+        // This program was just started by the user, so it may come to the front. It passes that on.
+        let mut process = 0;
+        GetWindowThreadProcessId(s.1, &mut process);
+        AllowSetForegroundWindow(process);
+        let d = COPYDATASTRUCT { dwData: HANDED, cbData: text.len() as u32, lpData: text.as_ptr().cast_mut().cast() };
+        let mut answer = 0;
+        let sent = SendMessageTimeoutW(s.1, WM_COPYDATA, 0, &raw const d as isize, SMTO_ABORTIFHUNG, 5000, &mut answer);
+        Some(sent != 0 && answer == 1)
+    }
+}
+
+fn hwnd(window: &dyn crate::Parent) -> Option<HWND> {
+    match window.window_handle().ok()?.as_raw() {
+        raw_window_handle::RawWindowHandle::Win32(h) => Some(h.hwnd.get() as HWND),
+        _ => None,
+    }
+}
+
+/// Brings the window over all others and gives it the keyboard.
+pub fn raise(window: &dyn crate::Parent) {
+    if let Some(w) = hwnd(window) {
+        unsafe { to_front(w) };
+    }
+}
+
+unsafe fn to_front(w: HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetLastActivePopup, IsIconic, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE};
+    if IsIconic(w) != 0 {
+        ShowWindow(w, SW_RESTORE);
+    }
+    // Its open dialog, if it has one: the window itself takes no input then.
+    if SetForegroundWindow(GetLastActivePopup(w)) == 0 {
+        // Windows keeps the keyboard where it is, but the window can still be seen.
+        for z in [HWND_TOPMOST, HWND_NOTOPMOST] {
+            SetWindowPos(w, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
 pub fn local_time() -> (u16, u8, u8, u8, u8) {
     let t = unsafe {
         let mut t = std::mem::zeroed();

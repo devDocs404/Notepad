@@ -14,6 +14,8 @@ struct Entry {
     name: String,
     depth: u32,
     dir: bool,
+    /// Notepad has no way to show it.
+    unsupported: bool,
 }
 
 #[derive(Default)]
@@ -24,6 +26,12 @@ pub struct Folder {
     selected: Option<PathBuf>,
     /// Bring this file into view in the next frame.
     show: bool,
+    pub hide_unsupported: bool,
+}
+
+/// By its name: a program, a video and the like. The folder pane shows it fainter and the palette leaves it out.
+pub fn unsupported(name: &str) -> bool {
+    np_core::filekind::is_known_binary_ext(name) && !np_viewers::shows(Path::new(name))
 }
 
 fn hidden(e: &std::fs::DirEntry) -> bool {
@@ -64,7 +72,11 @@ impl Folder {
             .flatten()
             .filter(|e| all || !hidden(e))
             .take(MAX)
-            .map(|e| Entry { name: e.file_name().to_string_lossy().into_owned(), dir: e.path().is_dir(), path: e.path(), depth })
+            .map(|e| {
+                let (name, dir) = (e.file_name().to_string_lossy().into_owned(), e.path().is_dir());
+                Entry { unsupported: !dir && unsupported(&name), name, dir, path: e.path(), depth }
+            })
+            .filter(|e| !(self.hide_unsupported && e.unsupported))
             .collect();
         found.sort_by_cached_key(|e| (!e.dir, e.name.to_lowercase()));
         for e in found {
@@ -152,7 +164,7 @@ impl App {
         let event = ui.list(list, "Files", f.rows.len(), selected, false, |i| {
             let e = &f.rows[i];
             let open = f.open.contains(&e.path);
-            ListRow { icon: Some(if !e.dir { Icon::File } else if open { Icon::FolderOpen } else { Icon::Folder }), label: e.name.clone(), depth: e.depth, open: e.dir.then_some(open), ..ListRow::default() }
+            ListRow { icon: Some(if !e.dir { Icon::File } else if open { Icon::FolderOpen } else { Icon::Folder }), label: e.name.clone(), depth: e.depth, open: e.dir.then_some(open), dim: e.unsupported, ..ListRow::default() }
         });
         let all = self.settings.show_hidden;
         match event {

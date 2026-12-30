@@ -68,6 +68,12 @@ const BROKEN: &str = "The file is damaged.";
 
 type Load = fn(&Path) -> Result<Ready, String>;
 
+/// There is a view for files with this name's ending, unless the file is too large for it.
+pub fn shows(path: &Path) -> bool {
+    let ext = util::ext(path);
+    matches!(ext.as_str(), "csv" | "tsv" | "xlsx" | "xls" | "xlsb" | "ods" | "xlsm" | "zip" | "docx" | "rtf" | "pdf") || sys::IMAGES.contains(&ext.as_str())
+}
+
 fn loader(path: &Path) -> Option<Load> {
     let small = || std::fs::metadata(path).is_ok_and(|m| m.len() < LARGE);
     Some(match util::ext(path).as_str() {
