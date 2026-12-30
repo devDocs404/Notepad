@@ -3,7 +3,15 @@
 use super::Editor;
 use suite_ui::{Cursor, Ime, Rect, Ui};
 
+/// Milliseconds.
+const PULSE: u64 = 350;
+
 impl Editor {
+    /// Draws the eye to the selection once, such as a result that was jumped to.
+    pub fn pulse(&mut self) {
+        self.pulse.0 = true;
+    }
+
     /// Runs and draws the editor in `r`. Returns true when the text changed.
     /// It does not ask for another run: draw what shows its state (a status bar) after it, or set `out.again`.
     pub fn frame(&mut self, ui: &mut Ui, r: Rect, label: &str) -> bool {
@@ -50,6 +58,11 @@ impl Editor {
             self.typed(ui);
         }
         self.tick(now);
+        let pulse = ui.id(("pulse", label));
+        if std::mem::take(&mut self.pulse.0) {
+            ui.kick(pulse, PULSE);
+        }
+        self.pulse.1 = ui.glide(pulse, 0.0, PULSE);
 
         ui.canvas.push(px, true);
         let shown = self.paint(ui.canvas, now);

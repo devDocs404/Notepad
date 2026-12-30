@@ -27,7 +27,9 @@ The first lines were taken from the repo on 2026-12-27.
 - 2026-12-30: Files that can't be shown are fainter in the folder pane, or hidden by a setting, and not in the palette | they only got in the way
 - 2026-12-30: The menu is one panel with pages instead of menus beside menus, with a line that explains each item. Rare commands are only in the palette and Settings | the old menus were confusing
 - 2026-12-30: A tab becomes its own window: drag it out, or *Move tab to a new window*. The old window keeps it until the new one has its text | the user could not separate a tab
+- 2026-12-31: A tab goes back into another window: drop it, or the window by its only tab, on that window's tabs, or right-click it. Windows only. An emptied window closes and leaves the session to the other one | the user could not merge them again
 - 2026-12-31: Word wrap is on for text and off for code, each with its own setting; Windows 10 Notepad has it off | long lines ran off the side
 - 2026-12-31: A right click in the text opens a menu, Ctrl+Shift+T brings back a closed tab, and a button says its name and keys when the mouse rests on it | people expect it
 - 2026-12-31: The folder pane looks every 2 seconds, on another thread, for files that came or went; no watcher library | same on all systems, no dependency
 - 2026-12-31: Settings have pages, and the accent is picked from the six suite colors or typed | one long list was hard to use
+- 2026-12-31: Twelve small movements (tabs, buttons, menus, questions, panes, switches, saving, Find), 0.1 to 0.2 seconds, one pulse 0.35; only drawn, the mouse and screen readers meet everything at its final place; off when the system shows no animations | the user picked them all; it must still feel fast

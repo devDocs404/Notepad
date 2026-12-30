@@ -83,6 +83,8 @@ pub trait Canvas {
     fn pop(&mut self);
     /// The part that shows, in the coordinates in use.
     fn visible(&self) -> Rect;
+    /// Everything drawn from now on is only so solid, 0 to 255. Returns what it was.
+    fn opacity(&mut self, to: u8) -> u8;
 }
 
 /// Left, top, right, bottom.
@@ -95,13 +97,14 @@ pub struct Pixels<'a> {
     clip: (i32, i32, i32, i32),
     origin: (i32, i32),
     stack: Vec<(Edges, (i32, i32))>,
+    solid: u32,
 }
 
 impl Pixels<'_> {
     /// `0x00RRGGBB`, row by row.
     pub fn new(px: &mut [u32], width: usize) -> Pixels<'_> {
         let height = px.len() / width.max(1);
-        Pixels { px, width, clip: (0, 0, width as i32, height as i32), origin: (0, 0), stack: Vec::new() }
+        Pixels { px, width, clip: (0, 0, width as i32, height as i32), origin: (0, 0), stack: Vec::new(), solid: 255 }
     }
 
     fn edges(&self, r: Rect) -> (i32, i32, i32, i32) {
@@ -114,13 +117,17 @@ impl Pixels<'_> {
     fn blend(&mut self, x: i32, y: i32, w: i32, h: i32, f: impl Fn(i32, i32) -> (u32, u32)) {
         let c = self.clip;
         let (x0, x1) = (x.max(c.0), (x + w).min(c.2));
-        if x0 >= x1 {
+        if x0 >= x1 || self.solid == 0 {
             return;
         }
+        let solid = self.solid;
         for py in y.max(c.1)..(y + h).min(c.3) {
             let at = py as usize * self.width;
             for (i, d) in self.px[at + x0 as usize..at + x1 as usize].iter_mut().enumerate() {
-                let (color, a) = f(x0 - x + i as i32, py - y);
+                let (color, mut a) = f(x0 - x + i as i32, py - y);
+                if solid < 255 {
+                    a = a * solid / 255;
+                }
                 if a == 255 {
                     *d = color;
                 } else if a > 0 {
@@ -168,7 +175,9 @@ impl Pixels<'_> {
             self.blend(x0, y1 - e, w, e, |x, y| (color, (cover(dist(x, y + h - e)) * 255.0 + 0.5) as u32));
         }
         let (a, b) = (x0.clamp(c.0, c.2), x1.clamp(c.0, c.2));
-        if a < b {
+        if self.solid < 255 {
+            self.blend(x0, y0 + e, w, h - 2 * e, |_, _| (color, 255));
+        } else if a < b {
             for y in (y0 + e).max(c.1)..(y1 - e).min(c.3) {
                 let at = y as usize * self.width;
                 self.px[at + a as usize..at + b as usize].fill(color);
@@ -264,6 +273,10 @@ impl Canvas for Pixels<'_> {
             self.clip = c;
             self.origin = o;
         }
+    }
+
+    fn opacity(&mut self, to: u8) -> u8 {
+        std::mem::replace(&mut self.solid, to as u32) as u8
     }
 
     fn visible(&self) -> Rect {

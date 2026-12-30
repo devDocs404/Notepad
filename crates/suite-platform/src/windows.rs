@@ -255,33 +255,205 @@ unsafe extern "system" fn handed_proc(w: HWND, msg: u32, wp: usize, lp: isize, _
 /// Gives `text` to the window of `id` that was used last. None: there is no such window. False: it did not
 /// take it, such as one that runs as administrator.
 pub fn hand_over(id: &str, text: &str) -> Option<bool> {
-    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, EnumWindows, GetPropW, GetWindowThreadProcessId, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_COPYDATA};
-    struct Search(Vec<u16>, HWND);
-    // Windows lists the top one first.
+    let w = marked(&mark(id), null_mut());
+    (!w.is_null()).then(|| send(w, text))
+}
+
+/// The first window that `f` wants, from the top one down.
+fn find_window(mut f: impl FnMut(HWND) -> bool) -> HWND {
+    struct Search<'a>(&'a mut dyn FnMut(HWND) -> bool, HWND);
     unsafe extern "system" fn each(w: HWND, s: isize) -> i32 {
         let s = &mut *(s as *mut Search);
-        if GetPropW(w, s.0.as_ptr()).is_null() {
+        if !(s.0)(w) {
             return 1;
         }
         s.1 = w;
         0
     }
-    let mut s = Search(mark(id), null_mut());
+    let mut s = Search(&mut f, null_mut());
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows(Some(each), &raw mut s as isize) };
+    s.1
+}
+
+/// The window with this mark that was used last, but not `own`.
+fn marked(mark: &[u16], own: HWND) -> HWND {
+    find_window(|w| w != own && unsafe { !windows_sys::Win32::UI::WindowsAndMessaging::GetPropW(w, mark.as_ptr()).is_null() })
+}
+
+fn send(w: HWND, text: &str) -> bool {
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetWindowThreadProcessId, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_COPYDATA};
     unsafe {
-        EnumWindows(Some(each), &raw mut s as isize);
-        if s.1.is_null() {
-            return None;
-        }
-        // This program was just started by the user, so it may come to the front. It passes that on.
+        // The user just used this program, so it may come to the front. It passes that on.
         let mut process = 0;
-        GetWindowThreadProcessId(s.1, &mut process);
+        GetWindowThreadProcessId(w, &mut process);
         AllowSetForegroundWindow(process);
         let d = COPYDATASTRUCT { dwData: HANDED, cbData: text.len() as u32, lpData: text.as_ptr().cast_mut().cast() };
         let mut answer = 0;
-        let sent = SendMessageTimeoutW(s.1, WM_COPYDATA, 0, &raw const d as isize, SMTO_ABORTIFHUNG, 5000, &mut answer);
-        Some(sent != 0 && answer == 1)
+        let sent = SendMessageTimeoutW(w, WM_COPYDATA, 0, &raw const d as isize, SMTO_ABORTIFHUNG, 5000, &mut answer);
+        sent != 0 && answer == 1
     }
+}
+
+// ---------------------------------------------------------------- a tab that is dropped on another window
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Join {
+    /// A tab of another window hangs over the top of this one, or no longer does.
+    Over(bool),
+    /// This window was carried by its tab and let go over the top of another one: `give` reaches that.
+    Dropped,
+}
+
+/// The mark of the windows that belong together, the height of the top part, the message for `Over`.
+struct Joins {
+    mark: Vec<u16>,
+    top: f32,
+    message: u32,
+    f: Box<dyn Fn(Join)>,
+}
+
+thread_local! {
+    /// The window under the dragged tab, and the last one that was.
+    static OVER: Cell<(HWND, HWND)> = const { Cell::new((null_mut(), null_mut())) };
+    /// The window follows the mouse by its only tab. Then where it was.
+    static CARRY: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+}
+
+fn join_message() -> u32 {
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(wide("suite-tab-over").as_ptr()) }
+}
+
+/// Lets tabs move between the windows with this `id`. `top`: the height of the part to drop them on, at 100%.
+/// `f` is called from inside the event loop, so it only takes notes. Call this once, on the thread of the window.
+pub fn on_join(window: &dyn crate::Parent, id: &str, top: f32, f: impl Fn(Join) + 'static) {
+    let Some(w) = hwnd(window) else { return };
+    let j = Box::new(Joins { mark: mark(id), top, message: join_message(), f: Box::new(f) });
+    // Lives as long as the program.
+    unsafe { windows_sys::Win32::UI::Shell::SetWindowSubclass(w, Some(join_proc), 3, Box::into_raw(j) as usize) };
+}
+
+unsafe extern "system" fn join_proc(w: HWND, msg: u32, wp: usize, lp: isize, _: usize, j: usize) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_EXITSIZEMOVE, WM_MOVING};
+    let j = &*(j as *const Joins);
+    if msg == j.message {
+        (j.f)(Join::Over(wp != 0));
+        return 0;
+    }
+    match msg {
+        WM_MOVING if CARRY.get().is_some() => set_over(w, under_mouse(w, &j.mark, j.top, true), true),
+        WM_EXITSIZEMOVE => {
+            if let Some(from) = CARRY.take() {
+                // After Escape the window is back at its old place.
+                let to = if corner(w) == from { null_mut() } else { under_mouse(w, &j.mark, j.top, true) };
+                set_over(w, to, true);
+                set_over(w, null_mut(), true);
+                if !to.is_null() {
+                    (j.f)(Join::Dropped);
+                }
+            }
+        }
+        _ => {}
+    }
+    windows_sys::Win32::UI::Shell::DefSubclassProc(w, msg, wp, lp)
+}
+
+fn corner(w: HWND) -> (i32, i32) {
+    let mut r = RECT::default();
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(w, &mut r) };
+    (r.left, r.top)
+}
+
+/// The window with this mark whose top part is under the mouse, with nothing else in between.
+fn under_mouse(own: HWND, mark: &[u16], top: f32, through_own: bool) -> HWND {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let mut p = POINT::default();
+        GetCursorPos(&mut p);
+        let w = find_window(|w| {
+            if w == own && through_own || IsWindowVisible(w) == 0 || IsIconic(w) != 0 || GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT != 0 {
+                return false;
+            }
+            let mut r = RECT::default();
+            GetWindowRect(w, &mut r);
+            if !(r.left..r.right).contains(&p.x) || !(r.top..r.bottom).contains(&p.y) {
+                return false;
+            }
+            // Windows of the store's apps and of other desktops are there, but not on the screen.
+            let mut cloaked = 0u32;
+            DwmGetWindowAttribute(w, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4);
+            cloaked == 0
+        });
+        if w.is_null() || w == own || GetPropW(w, mark.as_ptr()).is_null() {
+            return null_mut();
+        }
+        let mut c = POINT::default();
+        ClientToScreen(w, &mut c);
+        if ((p.y - c.y) as f32) < top * GetDpiForWindow(w) as f32 / 96.0 { w } else { null_mut() }
+    }
+}
+
+/// Tells the windows that the tab came or went. A carried window lets the other one shine through.
+fn set_over(own: HWND, to: HWND, carried: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let (old, last) = OVER.get();
+    if to == old {
+        return;
+    }
+    OVER.set((to, if to.is_null() { last } else { to }));
+    unsafe {
+        for (w, on) in [(old, 0), (to, 1)] {
+            if !w.is_null() {
+                PostMessageW(w, join_message(), on, 0);
+            }
+        }
+        if carried {
+            let look = GetWindowLongW(own, GWL_EXSTYLE);
+            if to.is_null() {
+                SetWindowLongW(own, GWL_EXSTYLE, look & !(WS_EX_LAYERED as i32));
+                RedrawWindow(own, null(), null_mut(), RDW_INVALIDATE | RDW_FRAME);
+            } else {
+                SetWindowLongW(own, GWL_EXSTYLE, look | WS_EX_LAYERED as i32);
+                SetLayeredWindowAttributes(own, 0, 150, LWA_ALPHA);
+            }
+        }
+    }
+}
+
+/// Says how the next move of the window is meant: true, its only tab takes it along and can be dropped.
+pub fn carry(window: &dyn crate::Parent, on: bool) {
+    CARRY.set(hwnd(window).filter(|_| on).map(corner));
+}
+
+/// While a tab is dragged with the mouse: is it over the top of another window with this `id`?
+pub fn over(window: &dyn crate::Parent, id: &str, top: f32) -> bool {
+    let Some(w) = hwnd(window) else { return false };
+    let to = under_mouse(w, &mark(id), top, false);
+    set_over(w, to, false);
+    !to.is_null()
+}
+
+/// The tab of `over` was dropped or went back.
+pub fn leave(window: &dyn crate::Parent) {
+    if let Some(w) = hwnd(window) {
+        set_over(w, null_mut(), false);
+    }
+}
+
+/// Is there another window with this `id`?
+pub fn others(window: &dyn crate::Parent, id: &str) -> bool {
+    hwnd(window).is_some_and(|w| !marked(&mark(id), w).is_null())
+}
+
+/// Gives `text` to the window that the tab was dropped on (see `on_handed_over`), or without `dropped`
+/// to the other window that was used last.
+pub fn give(window: &dyn crate::Parent, id: &str, dropped: bool, text: &str) -> bool {
+    let Some(own) = hwnd(window) else { return false };
+    let w = if dropped { OVER.get().1 } else { marked(&mark(id), own) };
+    !w.is_null() && send(w, text)
 }
 
 fn hwnd(window: &dyn crate::Parent) -> Option<HWND> {

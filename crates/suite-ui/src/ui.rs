@@ -4,6 +4,7 @@
 use crate::canvas::{Canvas, Rect};
 use crate::icon::Icon;
 use crate::input::{Clipboard, Cursor, Ime, Input, Key, Mods};
+use crate::motion::Move;
 use crate::text::{Face, Fonts, Para, Style};
 use accesskit::{Action, Node, NodeId, Role, TreeUpdate};
 use std::collections::hash_map::DefaultHasher;
@@ -45,8 +46,15 @@ pub struct Memory {
     /// The height of rows in lists and menus; 0 is the normal one.
     pub row: f32,
     pub(crate) fields: HashMap<Id, Field>,
+    /// No movements: the system asks for that, or a test.
+    pub still: bool,
+    pub(crate) moves: HashMap<Id, Move>,
+    pub(crate) strip: Strip,
     pub(crate) preedit: String,
     pub(crate) grab: f32,
+    /// The mouse holds a tab by its name, and it left its place.
+    pub(crate) grabbed: bool,
+    pub(crate) lifted: bool,
     /// The widgets that take the focus with Tab, in the order of the last run.
     order: Vec<Id>,
     /// The focus came from the keyboard: show it.
@@ -54,7 +62,18 @@ pub struct Memory {
     texts: HashMap<TextKey, (Rc<Para>, u32)>,
     /// The mouse is on something with this tip, since then. None: it was used, so it needs no tip.
     tip: Option<(u64, Option<Instant>)>,
-    run: u32,
+    pub(crate) run: u32,
+}
+
+/// The tabs as they were drawn last: key, name, left and right.
+#[derive(Default)]
+pub(crate) struct Strip {
+    pub run: u32,
+    pub width: f32,
+    pub end: f32,
+    pub tabs: Vec<(u64, String, f32, f32)>,
+    /// Just closed.
+    pub gone: Vec<(String, f32, f32, Instant)>,
 }
 
 impl Memory {
@@ -124,6 +143,8 @@ pub struct Ui<'a> {
     tip: Option<(Rect, String)>,
     /// This event is a click, a key or the wheel.
     used: bool,
+    /// See `shift`.
+    pub(crate) solid: Vec<u8>,
 }
 
 impl<'a> Ui<'a> {
@@ -134,6 +155,7 @@ impl<'a> Ui<'a> {
         if input.pressed {
             mem.active = None;
             mem.by_key = false;
+            (mem.grabbed, mem.lifted) = (false, false);
         }
         let used = input.pressed || input.right || input.key.is_some() || input.wheel != (0.0, 0.0);
         let order = std::mem::take(&mut mem.order);
@@ -167,6 +189,7 @@ impl<'a> Ui<'a> {
             parents: vec![(ROOT, root, Vec::new())],
             tip: None,
             used,
+            solid: Vec::new(),
         }
     }
 
@@ -181,9 +204,11 @@ impl<'a> Ui<'a> {
         self.out.tree.push((id, node));
         if self.input.released {
             self.mem.active = None;
+            (self.mem.grabbed, self.mem.lifted) = (false, false);
         }
         self.out.focus = self.mem.focus;
         let run = self.mem.run;
+        self.mem.moves.retain(|_, m| m.run == run);
         if self.mem.texts.len() > 1024 {
             self.mem.texts.retain(|_, t| t.1 == run);
         }
@@ -415,10 +440,20 @@ impl<'a> Ui<'a> {
 
     /// An icon in the middle of `r`, `size` high.
     pub fn icon(&mut self, r: Rect, icon: Icon, size: f32, color: u32) {
+        self.icon_turned(r, icon, size, color, 0.0);
+    }
+
+    /// The same, turned by a part of a full turn.
+    pub fn icon_turned(&mut self, r: Rect, icon: Icon, size: f32, color: u32, turn: f32) {
         let b = r.center(size, size).scaled(self.scale);
         let k = b.w / 16.0;
         let mut lines = icon.lines();
+        let (sin, cos) = (turn * std::f32::consts::TAU).sin_cos();
         for p in lines.iter_mut().flatten() {
+            if turn != 0.0 {
+                let (x, y) = (p.0 - 8.0, p.1 - 8.0);
+                *p = (8.0 + x * cos - y * sin, 8.0 + x * sin + y * cos);
+            }
             *p = (b.x + p.0 * k, b.y + p.1 * k);
         }
         self.canvas.strokes(&lines, (1.4 * k).max(1.0), color);

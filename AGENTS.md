@@ -14,7 +14,7 @@ Text editor and document viewer in Rust. Classic Notepad behaviour, own interfac
 | `crates/np-editor/` | Its editor widget: `doc` text and undo, `editor` view and input, `editor/access` screen readers, `editor/search` |
 | `crates/np-viewers/` | Its viewers: Markdown, images, PDF, tables, Word, RTF, ZIP. `sys/` per system |
 | `crates/np-core/src/buffer.rs` | Its text buffer for large files |
-| `crates/suite-ui/` | Widgets for any app: `ui` input and focus, `widgets`, `canvas`, `text`, `harness` tests without a window. A copy: edit `design-system/rust/suite-ui`, like suite-theme |
+| `crates/suite-ui/` | Widgets for any app: `ui` input and focus, `widgets`, `motion` small movements, `canvas`, `text`, `harness` tests without a window. A copy: edit `design-system/rust/suite-ui`, like suite-theme |
 | `crates/suite-platform/` | Dialogs, printing, one instance, updates, for any app |
 | `crates/np-core/src/sys/` | What differs per system: `windows.rs`, `portable.rs` |
 | `crates/np-core/src/syntax.rs`, `highlight.rs` | Colours in the editor, in preview code blocks |

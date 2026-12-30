@@ -19,7 +19,7 @@ mod sys;
 pub use dialog::Parent;
 pub use print::{print, Print};
 #[cfg(windows)]
-pub use sys::{add_recent, hand_over, on_end_session, on_handed_over, raise, set_app_id, EndSession};
+pub use sys::{add_recent, carry, give, hand_over, leave, on_end_session, on_handed_over, on_join, others, over, raise, set_app_id, EndSession, Join};
 pub use update::{is_newer, latest_release};
 
 /// Where settings go. The folder may not exist yet.

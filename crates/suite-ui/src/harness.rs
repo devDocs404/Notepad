@@ -33,12 +33,15 @@ pub struct Harness<A> {
     pub px: Vec<u32>,
     pub out: Output,
     pub now: Instant,
+    /// Where the last event left the mouse, and if its button is down.
+    mouse: ((f32, f32), bool),
 }
 
 impl<A> Harness<A> {
-    /// Runs once.
+    /// Runs once. Nothing moves, until a test clears `mem.still`.
     pub fn new(app: A, fonts: Fonts, theme: Theme, size: (u32, u32), run: fn(&mut A, &mut Ui)) -> Harness<A> {
-        let mut h = Harness { app, run, mem: Memory::default(), fonts, theme, clip: Clip::default(), size, scale: 1.0, px: Vec::new(), out: Output::default(), now: Instant::now() };
+        let mut h = Harness { app, run, mem: Memory::default(), fonts, theme, clip: Clip::default(), size, scale: 1.0, px: Vec::new(), out: Output::default(), now: Instant::now(), mouse: Default::default() };
+        h.mem.still = true;
         h.idle();
         h
     }
@@ -47,6 +50,7 @@ impl<A> Harness<A> {
     pub fn send(&mut self, mut input: Input) {
         self.px.resize((self.size.0 * self.size.1) as usize, 0);
         input.now = self.now;
+        self.mouse = (input.mouse, input.down);
         for _ in 0..8 {
             let mut cv = Pixels::new(&mut self.px, self.size.0 as usize);
             let mut ui = Ui::new(&mut cv, self.size, self.scale, &self.fonts, &self.theme, &mut input, &mut self.clip, &mut self.mem);
@@ -62,6 +66,11 @@ impl<A> Harness<A> {
 
     pub fn idle(&mut self) {
         self.send(Input::default());
+    }
+
+    /// Time went by, and the mouse stays where it was.
+    pub fn idle_there(&mut self) {
+        self.send(Input { mouse: self.mouse.0, down: self.mouse.1, ..Input::default() });
     }
 
     pub fn key(&mut self, key: Key, mods: Mods) {

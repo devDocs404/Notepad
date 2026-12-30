@@ -2,6 +2,12 @@
 
 <!-- Newest on top. Format: `YYYY-MM-DD — version: what changed`. -->
 
+- 2026-12-31 — 0.21.0:
+  - **A tab goes back into another window**: drop it on that window's tabs, or right-click it and choose *Move to the other window*. A window with only one tab can be dropped there too. Unsaved text goes with it. Windows only so far.
+  - **Small movements**: tabs grow, shrink and slide into place, a dragged tab follows the mouse, and the line of the current tab slides to the new one. Buttons fade and press in, menus and questions fade in, the folder pane and Find slide open and closed, and switches slide.
+  - **Saved**: the dot of a changed tab becomes a check mark for a moment.
+  - **Find**: the result you jump to gives one short pulse.
+  - **Calm if you like**: when animations are turned off in the system, Notepad shows none. Restart it after you change that.
 - 2026-12-31 — 0.20.0:
   - **A tab can become its own window**: drag it out of the row of tabs, or right-click it and choose *Move tab to a new window*. Unsaved text goes with it.
   - **Right-click in the text** opens a menu: Undo, Cut, Copy, Paste, Delete, Select all and Find.

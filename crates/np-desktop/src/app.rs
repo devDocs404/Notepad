@@ -32,6 +32,8 @@ const MAC: bool = cfg!(target_os = "macos");
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowAct {
     Drag,
+    /// The same, by its only tab: dropped on another window, the tab goes there.
+    Carry,
     /// To the left (-1) or right (1), up (-1) or down (1).
     Resize(i8, i8),
     Minimize,
@@ -45,6 +47,21 @@ pub trait Host {
     fn window(&mut self, act: WindowAct);
     /// A new window with the tab that is in this folder, at this place of the window. True once it has it.
     fn move_out(&mut self, tab: &Path, at: Option<(f32, f32)>) -> bool;
+    /// Is there another window that can take a tab?
+    fn others(&mut self) -> bool {
+        false
+    }
+    /// Is the dragged tab over the top of such a window? That one shows it.
+    fn over(&mut self) -> bool {
+        false
+    }
+    /// The tab is no longer dragged.
+    fn leave(&mut self) {}
+    /// Gives the tab in this folder to the window it was dropped on, or to the one used last. True once it has it.
+    /// `session`: this window closes then, and the other one can keep the tabs for the next start.
+    fn give(&mut self, _tab: &Path, _dropped: bool, _session: bool) -> bool {
+        false
+    }
     fn open_files(&mut self, dir: Option<&Path>) -> Vec<PathBuf>;
     fn save_file(&mut self, dir: Option<&Path>, name: &str) -> Option<PathBuf>;
     fn pick_folder(&mut self, dir: Option<&Path>) -> Option<PathBuf>;
@@ -79,6 +96,7 @@ pub enum Act {
     CloseTab(u64),
     CloseOthers(u64),
     MoveOut(u64),
+    Join(u64),
     /// Close it without saving, then go on with the next one.
     Discard(u64, Box<Act>),
     SaveThen(u64, Box<Act>),
@@ -188,7 +206,9 @@ pub struct App {
     /// The command that waits for its new key, in the Settings tab.
     pub(crate) capture: Option<Command>,
     /// A tab is held outside of the strip.
-    pulled: bool,
+    pulled: Option<bool>,
+    /// A tab of another window hangs over this one.
+    pub tab_over: bool,
     message: Option<(String, Instant)>,
     overlay: Option<Overlay>,
     files: Vec<String>,
@@ -236,7 +256,8 @@ impl App {
             capture: None,
             focus_mode: false,
             zoom_by: 0.0,
-            pulled: false,
+            pulled: None,
+            tab_over: false,
             message: None,
             overlay: None,
             files: Vec::new(),
@@ -646,6 +667,7 @@ impl App {
             }
             Act::CloseTab(id) => self.close_tab(id),
             Act::MoveOut(id) => self.move_out(id, None),
+            Act::Join(id) => self.join_other(id, false),
             Act::CloseOthers(id) => {
                 let next = self.tabs.iter().find(|t| t.id != id).map(|t| t.id);
                 if let Some(other) = next {
@@ -915,6 +937,16 @@ impl App {
     fn draw_overlay(&mut self, ui: &mut Ui) {
         let Some(mut o) = self.overlay.take() else { return };
         let mut done: Option<Act> = None;
+        // Menus and the search box come down a little; a question comes with the dimmed window.
+        let (name, drop) = match &o {
+            Overlay::Menu(_) | Overlay::Book { .. } => ("menu", 6.0),
+            Overlay::Palette { .. } => ("palette", 6.0),
+            _ => ("question", 0.0),
+        };
+        let id = ui.id(("comes", name));
+        let k = ui.glide_from(id, 0.0, 1.0, suite_ui::BASE);
+        // Solid sooner than it arrives, so the text under it does not mix with its own.
+        ui.shift(0.0, (k - 1.0) * drop, 1.0 - (1.0 - k).powi(2));
         match &mut o {
             Overlay::Menu(l) => {
                 let items: Vec<MenuItem> = l.items.iter().map(|i| i.0.clone()).collect();
@@ -1069,6 +1101,7 @@ impl App {
                 ui.end();
             }
         }
+        ui.unshift();
         match done {
             None => self.overlay = Some(o),
             Some(a) => {
@@ -1120,35 +1153,100 @@ impl App {
             self.menu_bar(ui, r);
         }
         let status = (bars && self.settings.status_bar).then(|| all.take_bottom(STATUS));
-        if bars && self.state.pane && self.folder.root().is_some() && all.w > 400.0 {
+        // The folder pane and the find bar slide. The text takes its final place at once and is only
+        // drawn on its way there, so its lines are not broken anew for each picture.
+        let whole = all;
+        ui.clip(whole);
+        let (mut dx, mut dy) = (0.0, 0.0);
+        // The part of the right side where a pane still slides away.
+        let mut cut = 0.0;
+        let open = bars && self.state.pane && self.folder.root().is_some() && all.w > 400.0;
+        let id = ui.id("pane slides");
+        let k = ui.glide(id, open as u32 as f32, suite_ui::BASE);
+        if open || k > 0.0 {
             // In a small window the text keeps most of the room.
             let most = if all.w < 700.0 { (all.w * 0.4).max(140.0) } else { all.w - 240.0 };
             let w = self.state.pane_width.clamp(140.0, most);
             let right = self.settings.pane_side == "right";
-            let r = if right { all.take_right(w) } else { all.take_left(w) };
+            let mut rest = all;
+            let r = if right { rest.take_right(w) } else { rest.take_left(w) };
+            let line = if right { rest.take_right(1.0) } else { rest.take_left(1.0) };
+            let away = (w + 1.0) * if right { 1.0 } else { -1.0 };
+            if open {
+                all = rest;
+                dx = away * (1.0 - k);
+            } else {
+                ui.enabled = false;
+                dx = -away * k;
+            }
+            if right {
+                // The text stays where it is.
+                dx = 0.0;
+                cut = if open { 0.0 } else { away * k };
+            }
+            ui.fill(whole, 0.0, c.editor_bg);
+            ui.shift(away * (1.0 - k), 0.0, 1.0);
             self.folder_pane(ui, r);
-            let line = if right { all.take_right(1.0) } else { all.take_left(1.0) };
             let by = ui.splitter(line, "Width of the folder pane");
+            ui.unshift();
+            ui.enabled = !overlay;
             if by != 0.0 {
                 self.state.pane_width = (if right { w - by } else { w + by }).clamp(140.0, all.w.max(140.0));
                 ui.out.again = true;
             }
         }
-        if self.find.open && self.tab().text().is_some() {
-            let r = all.take_top(self.find_height(all.w));
+        let text = self.tab().text().is_some();
+        let open = self.find.open && text;
+        let h = if open { self.find_height(all.w) } else { 0.0 };
+        // Another tab has its bar at once.
+        let id = ui.id(("find slides", self.tab().id));
+        let shown = ui.glide(id, h, suite_ui::BASE);
+        if open || text && shown > 0.0 {
+            let r = Rect { h: self.find_height(all.w), ..all };
+            all.take_top(h);
+            dy = shown - h;
+            let part = Rect { x: r.x + dx, w: r.w - cut, h: shown.round(), ..r };
+            ui.fill(part, 0.0, c.surface);
+            ui.clip(part);
+            ui.shift(dx, 0.0, 1.0);
+            ui.enabled = open && !overlay;
             self.find_bar(ui, r);
+            ui.enabled = !overlay;
+            ui.unshift();
+            ui.unclip();
         }
-        self.content(ui, all);
+        if dy < 0.0 {
+            ui.fill(Rect { y: all.bottom() + dy, h: -dy, ..all }, 0.0, c.editor_bg);
+        }
+        if (dx, dy, cut) == (0.0, 0.0, 0.0) {
+            self.content(ui, all);
+        } else {
+            // Below the find bar, beside the pane.
+            let top = whole.y + shown.round();
+            ui.clip(Rect { x: all.x + dx, y: top, w: all.w - cut, h: whole.bottom() - top });
+            ui.shift(dx, dy, 1.0);
+            self.content(ui, all);
+            ui.unshift();
+            ui.unclip();
+        }
+        ui.unclip();
         // After the text: it shows where this event put the caret.
         if let Some(r) = status {
             self.status_bar(ui, r);
         }
         ui.enabled = true;
-        if self.pulled {
-            const NOTE: &str = "Let go to open it in a new window";
-            let (w, h) = (ui.measure(NOTE, BODY, None).0 + space::S24, 32.0);
+        if let Some(over) = self.pulled {
+            let note = if over { "Let go to move it to that window" } else { "Let go to open it in a new window" };
+            let (w, h) = (ui.measure(note, BODY, None).0 + space::S24, 32.0);
             let (x, y) = ui.input.mouse;
             let b = Rect::new((x + 14.0).min(ui.size.0 - w - 8.0).max(8.0), (y + 14.0).min(ui.size.1 - h - 8.0).max(8.0), w, h);
+            ui.panel(b);
+            ui.label(b.inset(space::S12, 0.0), note, BODY, c.text);
+        }
+        if self.tab_over {
+            const NOTE: &str = "Let go to add the tab here";
+            ui.frame(Rect::new(2.0, 2.0, ui.size.0 - 4.0, 38.0), ui.radius(), c.accent);
+            let b = Rect::new(space::S12, 46.0, ui.measure(NOTE, BODY, None).0 + space::S24, 32.0);
             ui.panel(b);
             ui.label(b.inset(space::S12, 0.0), NOTE, BODY, c.text);
         }
@@ -1307,8 +1405,11 @@ impl App {
                 let id = ui.id(label);
                 let a = ui.interact(id, b, false);
                 let red = act == WindowAct::Close && a.hovered;
-                if a.hovered {
-                    ui.fill(b, 0.0, if red { c.error } else if a.held { c.surface_3 } else { c.surface_2 });
+                if red {
+                    let over = ui.felt(id, &a).0;
+                    ui.fill(b, 0.0, suite_theme::mix(c.bg, c.error, over));
+                } else {
+                    ui.feel(id, b, 0.0, &a);
                 }
                 ui.icon(b, icon, 14.0, if red { suite_theme::ink_on(c.error) } else { c.text_2 });
                 ui.node(id, Role::Button, label, b, |n| n.add_action(suite_ui::accesskit::Action::Click));
@@ -1337,7 +1438,7 @@ impl App {
         }
         // Some room is always left to move the window by.
         let room = Rect { w: (r.w - 48.0).max(100.0), ..r };
-        let tabs: Vec<suite_ui::Tab> = self.tabs.iter().map(|t| suite_ui::Tab { title: t.title(), hint: t.path.as_ref().map_or(String::new(), |p| p.to_string_lossy().into_owned()), modified: t.modified() }).collect();
+        let tabs: Vec<suite_ui::Tab> = self.tabs.iter().map(|t| suite_ui::Tab { title: t.title(), hint: t.path.as_ref().map_or(String::new(), |p| p.to_string_lossy().into_owned()), modified: t.modified(), key: t.id, saved: t.saved }).collect();
         let hide = self.focus_mode || self.settings.tabs == "never" || self.settings.tabs == "many" && tabs.len() < 2;
         let (used, event) = if hide {
             let t = &tabs[self.current];
@@ -1347,14 +1448,17 @@ impl App {
         } else {
             ui.tabs(room, &tabs, self.current, &self.tip(Command::New, "New tab"))
         };
-        self.pulled = false;
+        let dragged = self.pulled.take().is_some();
         match event {
             // The only tab takes its window along.
             Some(TabEvent::Pull(_)) if self.tabs.len() == 1 => {
                 ui.mem.active = None;
-                self.host.window(WindowAct::Drag);
+                let settings = matches!(self.tab().body, Body::Settings);
+                self.host.window(if settings { WindowAct::Drag } else { WindowAct::Carry });
             }
-            Some(TabEvent::Pull(i)) => self.pulled = self.can_move(i),
+            Some(TabEvent::Pull(i)) if self.can_move(i) => self.pulled = Some(self.host.over()),
+            Some(TabEvent::Pull(_)) => {}
+            Some(TabEvent::Out(i)) if self.can_move(i) && self.host.over() => self.join_other(self.tabs[i].id, true),
             Some(TabEvent::Out(i)) => self.move_out(self.tabs[i].id, Some(ui.input.mouse)),
             Some(TabEvent::Select(i)) => self.select(i),
             Some(TabEvent::Close(i)) => self.close_tab(self.tabs[i].id),
@@ -1370,7 +1474,7 @@ impl App {
                 let has = t.path.is_none();
                 let path = t.path.clone().unwrap_or_default();
                 let on = |l: &str, off| MenuItem { disabled: off, ..MenuItem::new(l, "") };
-                let items = vec![
+                let mut items = vec![
                     (MenuItem::new("Close tab", ""), Act::CloseTab(t.id)),
                     (on("Move to a new window", !self.can_move(i)), Act::MoveOut(t.id)),
                     (on("Close other tabs", self.tabs.len() < 2), Act::CloseOthers(t.id)),
@@ -1379,9 +1483,15 @@ impl App {
                     (on("Show in the file manager", has), Act::Reveal(path.clone())),
                     (on("Rename...", has), Act::Ask(Prompt::Rename(path))),
                 ];
+                if !matches!(t.body, Body::Settings) && self.host.others() {
+                    items.insert(2, (MenuItem::new("Move to the other window", ""), Act::Join(t.id)));
+                }
                 self.menu("Tab", ui.input.mouse, items);
             }
             None => {}
+        }
+        if dragged && self.pulled.is_none() {
+            self.host.leave();
         }
         r.take_left(used);
         let id = ui.id("drag");
@@ -1418,9 +1528,7 @@ impl App {
             let b = Rect::new(at.0, r.y, ui.measure(m.0, BODY, None).0 + space::S20, r.h);
             let id = ui.id(i);
             let a = ui.interact(id, b, false);
-            if a.hovered {
-                ui.fill(b.inset(0.0, 2.0), 4.0, c.surface_2);
-            }
+            ui.feel(id, b.inset(0.0, 2.0), 4.0, &a);
             ui.text(b, m.0, BODY, c.text, 0.5);
             ui.node(id, Role::MenuItem, m.0, b, |n| n.add_action(suite_ui::accesskit::Action::Click));
             if a.clicked {

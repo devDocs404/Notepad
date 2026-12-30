@@ -1,6 +1,6 @@
 //! Tabs and their files: open, save, reload, close, and the session.
 
-use crate::app::{Act, App, WindowAct, NAME};
+use crate::app::{Act, App, Host, WindowAct, NAME};
 use np_core::encoding::{self, Encoding};
 use np_core::filekind::{self, GateKind};
 use np_core::session::{self, Session, TabEntry};
@@ -92,6 +92,8 @@ pub struct Tab {
     /// Percent.
     pub zoom: i32,
     pub(crate) editor_id: Option<Id>,
+    /// When its changes were written: the tab shows a check mark for a moment.
+    pub(crate) saved: Option<std::time::Instant>,
     stamp: Option<(SystemTime, u64)>,
     /// The text that the session's copy has.
     kept: Option<u64>,
@@ -221,7 +223,7 @@ impl App {
         let id = self.next_id;
         self.next_id += 1;
         let stamp = path.as_deref().and_then(stamp);
-        self.tabs.push(Tab { id, path, body, zoom: 100, editor_id: None, stamp, kept: None });
+        self.tabs.push(Tab { id, path, body, zoom: 100, editor_id: None, saved: None, stamp, kept: None });
         self.select(self.tabs.len() - 1);
         self.configure_tabs();
     }
@@ -477,6 +479,10 @@ impl App {
             self.error(format!("{}\n{e}", path.display()));
             return false;
         }
+        if d.editor.modified() {
+            self.tabs[i].saved = Some(self.now);
+        }
+        let Body::Text(d) = &mut self.tabs[i].body else { return false };
         d.editor.mark_saved();
         d.encoding = enc;
         if d.show != Show::Text {
@@ -546,18 +552,88 @@ impl App {
 
     /// Gives a tab its own window, with the text that is not saved. It stays here until that window has it.
     pub(crate) fn move_out(&mut self, id: u64, at: Option<(f32, f32)>) {
-        let Some(i) = self.index(id).filter(|&i| self.can_move(i)) else { return };
+        if self.index(id).is_some_and(|i| self.can_move(i)) && !self.send_tab(id, |h, dir| h.move_out(dir, at)) {
+            self.error("Couldn't move this tab to a new window. It is still here, with all its text.");
+        }
+    }
+
+    /// Gives a tab to another window: the one it was dropped on, or the one used last. Without tabs this one closes.
+    pub fn join_other(&mut self, id: u64, dropped: bool) {
+        let Some(i) = self.index(id).filter(|&i| !matches!(self.tabs[i].body, Body::Settings)) else { return };
+        let last = self.tabs.len() == 1;
+        // Only then the other window can take the session: nothing is left in it.
+        let session = last && self.session.is_some();
+        self.select(i);
+        if !self.send_tab(id, |h, dir| h.give(dir, dropped, session)) {
+            return self.error("Couldn't move this tab to the other window. It is still here, with all its text.");
+        }
+        if last {
+            self.host.window(WindowAct::Close);
+        }
+    }
+
+    /// True once `to` gave it to another window. Then it is gone here.
+    fn send_tab(&mut self, id: u64, to: impl FnOnce(&mut dyn Host, &Path) -> bool) -> bool {
+        let Some(i) = self.index(id) else { return false };
         self.save_state();
         let dir = self.config.join("moving").join(format!("{}-{id}", std::process::id()));
         let kept = self.tabs[i].kept.take();
-        let moved = std::fs::create_dir_all(&dir).is_ok() && self.write_tabs(&dir, Some(id)) && self.host.move_out(&dir, at);
+        let moved = std::fs::create_dir_all(&dir).is_ok() && self.write_tabs(&dir, Some(id)) && to(&mut *self.host, &dir);
         self.tabs[i].kept = kept;
         let _ = std::fs::remove_dir_all(&dir);
-        if !moved {
-            return self.error("Couldn't move this tab to a new window. It is still here, with all its text.");
+        if moved {
+            self.drop_tab(i, false);
+            // Or it would come back here too at the next start.
+            self.save_session();
         }
-        self.drop_tab(i, false);
-        // Or it would come back here too at the next start.
+        moved
+    }
+
+    /// The other side of `join_other`: one more tab in this window. False: the old one still has it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn add_tab(&mut self, dir: &Path) -> bool {
+        self.tab_over = false;
+        let Some(s) = session::load_manifest(dir) else { return false };
+        let (mine, current, next) = (std::mem::take(&mut self.tabs), self.current, self.next_id);
+        self.read_tabs(dir, &s);
+        let new = std::mem::replace(&mut self.tabs, mine).pop();
+        (self.current, self.next_id) = (current, next);
+        let empty = !s.tabs.iter().any(|e| e.path.is_some() || e.has_buffer);
+        if new.is_none() && !empty || std::fs::rename(dir.join("session.bin"), dir.join(TAKEN)).is_err() {
+            return false;
+        }
+        self.close_menus();
+        let Some(mut t) = new else {
+            self.new_tab();
+            return true;
+        };
+        if let Some(i) = t.path.as_ref().and_then(|p| self.tabs.iter().position(|o| o.path.as_ref() == Some(p))) {
+            if !t.modified() {
+                self.select(i);
+                return true;
+            }
+            // The file is open here too. This text is not in it: it comes without a name.
+            (t.path, t.stamp) = (None, None);
+        }
+        // Its text lies in the other window's folder.
+        (t.id, t.kept) = (self.next_id, None);
+        self.next_id += 1;
+        if self.tabs.len() == 1 && self.tab().untouched() {
+            self.tabs.clear();
+        }
+        self.tabs.push(t);
+        self.current = self.tabs.len() - 1;
+        self.configure_tabs();
+        self.select(self.current);
+        self.save_at = Some(self.now + Duration::from_millis(200));
+        true
+    }
+
+    /// The window that had the session closed and left it empty: from now on this one keeps it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn keep_session(&mut self, dir: PathBuf) {
+        self.session = Some(dir);
+        self.tabs.iter_mut().for_each(|t| t.kept = None);
         self.save_session();
     }
 
@@ -769,7 +845,7 @@ impl App {
                 },
                 (None, None) => continue,
             };
-            let mut t = Tab { id: e.buf_id, stamp: path.as_deref().and_then(stamp), path, body, zoom: e.zoom.clamp(10, 500), editor_id: None, kept: None };
+            let mut t = Tab { id: e.buf_id, stamp: path.as_deref().and_then(stamp), path, body, zoom: e.zoom.clamp(10, 500), editor_id: None, saved: None, kept: None };
             if let Body::Text(d) = &mut t.body {
                 if kept.is_some() {
                     t.kept = Some(d.editor.revision());

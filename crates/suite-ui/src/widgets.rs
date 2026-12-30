@@ -3,11 +3,13 @@
 use crate::canvas::Rect;
 use crate::icon::Icon;
 use crate::input::{Cursor, Ime, Key, Mods};
+use crate::motion::{part, rest, BASE, FAST, STEP};
 use crate::text::{Face, Style};
-use crate::ui::{Field, Id, Response, Ui};
+use crate::ui::{Field, Id, Response, Strip, Ui};
 use accesskit::{Action, Role, Toggled};
 use suite_theme::ink_tab;
 use suite_tokens::{space, text_size};
+use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub const BODY: Style = Style::new(Face::Sans, text_size::SM);
@@ -75,6 +77,10 @@ pub struct Tab {
     pub title: String,
     pub hint: String,
     pub modified: bool,
+    /// The same tab in every run, wherever it is; 0 when tabs never move.
+    pub key: u64,
+    /// It was saved then: a check mark says so for a moment.
+    pub saved: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,19 +162,28 @@ impl Ui<'_> {
         let a = self.interact(id, r, true);
         let c = self.theme.colors;
         let rad = self.radius();
-        let (bg, fg) = match look {
-            Look::Primary => (Some(c.accent), c.on_accent),
-            _ if a.held => (Some(c.surface_3), c.text),
-            _ if a.hovered => (Some(c.surface_2), c.text),
-            Look::Normal => (Some(c.surface), c.text),
-            Look::Quiet => (None, c.text_2),
+        // It gets a little smaller while it is pressed.
+        let (over, press) = self.felt(id, &a);
+        let b = r.inset(press.round(), press.round());
+        let fg = match look {
+            Look::Primary => {
+                self.fill(b, rad, c.accent);
+                self.shift(0.0, 0.0, over);
+                self.frame(b, rad, c.text);
+                self.unshift();
+                c.on_accent
+            }
+            Look::Normal => {
+                let ground = suite_theme::mix(c.surface, c.surface_2, over);
+                self.fill(b, rad, suite_theme::mix(ground, c.surface_3, press));
+                self.frame(b, rad, c.border_strong);
+                c.text
+            }
+            Look::Quiet => {
+                self.feel(id, b, rad, &a);
+                suite_theme::mix(c.text_2, c.text, over)
+            }
         };
-        if let Some(bg) = bg {
-            self.fill(r, rad, bg);
-        }
-        if look == Look::Normal || (look == Look::Primary && a.hovered) {
-            self.frame(r, rad, if look == Look::Primary { c.text } else { c.border_strong });
-        }
         self.focus_ring(r, a.focused);
         self.text(r.inset(space::S8, 0.0), label, BODY.weight(500), fg, 0.5);
         self.node(id, Role::Button, label, r, |n| n.add_action(Action::Click));
@@ -177,15 +192,29 @@ impl Ui<'_> {
 
     /// `label` is for screen readers. `on` marks a button that is switched on.
     pub fn icon_button(&mut self, r: Rect, icon: Icon, label: &str, on: bool) -> bool {
+        self.icon_button_at(r, r.x, icon, label, on)
+    }
+
+    /// `x`: where it is drawn while it moves to its place `r`. The plus turns when it is clicked.
+    fn icon_button_at(&mut self, r: Rect, x: f32, icon: Icon, label: &str, on: bool) -> bool {
         let id = self.id(("icon", label));
         let a = self.interact(id, r, true);
         let c = self.theme.colors;
-        if a.held || a.hovered || on {
-            let bg = if a.held { c.surface_3 } else { c.surface_2 };
-            self.fill(r, self.radius(), bg);
+        let b = Rect { x, ..r };
+        if on {
+            self.fill(b, self.radius(), c.surface_2);
         }
-        self.focus_ring(r, a.focused);
-        self.icon(r, icon, 16.0, if on { c.accent_text } else if a.hovered { c.text } else { c.text_2 });
+        let rad = self.radius();
+        let press = self.feel(id, b, rad, &a);
+        self.focus_ring(b, a.focused);
+        let mut turn = 0.0;
+        if icon == Icon::Plus {
+            if a.clicked {
+                self.kick(part(id, 3), 200);
+            }
+            turn = -0.25 * self.glide(part(id, 3), 0.0, 200);
+        }
+        self.icon_turned(b, icon, 16.0 - 3.0 * press, if on { c.accent_text } else if a.hovered { c.text } else { c.text_2 }, turn);
         self.node(id, Role::Button, label, r, |n| {
             n.add_action(Action::Click);
             if on {
@@ -206,12 +235,12 @@ impl Ui<'_> {
         let c = self.theme.colors;
         let s = Rect::new(r.right() - 36.0, r.y + (r.h - 20.0) / 2.0, 36.0, 20.0);
         self.text(Rect { w: r.w - 44.0, ..r }, label, BODY, c.text, 0.0);
-        self.fill(s, 10.0, if *on { c.accent } else { c.surface_3 });
-        if !*on {
-            self.frame(s, 10.0, c.border_strong);
+        let k = self.glide(id, *on as u32 as f32, BASE);
+        self.fill(s, 10.0, suite_theme::mix(c.surface_3, c.accent, k));
+        if k < 1.0 {
+            self.frame(s, 10.0, suite_theme::mix(c.border_strong, c.accent, k));
         }
-        let x = if *on { s.right() - 17.0 } else { s.x + 3.0 };
-        self.fill(Rect::new(x, s.y + 3.0, 14.0, 14.0), 7.0, if *on { c.on_accent } else { c.text_2 });
+        self.fill(Rect::new(s.x + 3.0 + 16.0 * k, s.y + 3.0, 14.0, 14.0), 7.0, suite_theme::mix(c.text_2, c.on_accent, k));
         self.focus_ring(s, a.focused);
         let state = if *on { Toggled::True } else { Toggled::False };
         self.node(id, Role::Switch, label, r, |n| {
@@ -226,7 +255,8 @@ impl Ui<'_> {
         let id = self.id(("select", label));
         let a = self.interact(id, r, true);
         let c = self.theme.colors;
-        self.fill(r, self.radius(), if a.hovered { c.surface_2 } else { c.surface });
+        let (over, _) = self.felt(id, &a);
+        self.fill(r, self.radius(), suite_theme::mix(c.surface, c.surface_2, over));
         self.frame(r, self.radius(), c.border_strong);
         self.focus_ring(r, a.focused);
         self.text(Rect::new(r.x + space::S8, r.y, r.w - 32.0, r.h), value, BODY, c.text, 0.0);
@@ -903,10 +933,45 @@ impl Ui<'_> {
         }
         let off = off.clamp(0.0, max);
         self.mem.scroll.insert(id, off);
+        // Where each one is drawn, on its way to its place. Not while the window changes its width.
+        let run = self.mem.run;
+        let mut old = std::mem::take(&mut self.mem.strip);
+        let moves = !self.mem.still && run.wrapping_sub(old.run) <= 1 && old.width == r.w;
+        let key = |i: usize| if tabs[i].key != 0 { tabs[i].key } else { i as u64 + 1 };
+        let mut places: Vec<(f32, f32)> = Vec::with_capacity(tabs.len());
+        for i in 0..tabs.len() {
+            let (left, right) = (i as f32 * w, (i + 1) as f32 * w);
+            let (one, two) = (self.id(("left", key(i))), self.id(("right", key(i))));
+            if !moves {
+                self.put(one, left);
+                self.put(two, right);
+            }
+            // A new one grows out of the plus.
+            let from = if i + 1 == tabs.len() { old.end.min(left + w) } else { left };
+            places.push((self.glide_from(one, from, left, BASE), self.glide_from(two, from, right, BASE)));
+        }
+        let now = self.input.now;
+        const LEAVE: Duration = Duration::from_millis(BASE);
+        old.gone.retain(|g| now < g.3 + LEAVE);
+        let closed: Vec<_> = old.tabs.iter().filter(|o| !(0..tabs.len()).any(|i| key(i) == o.0)).collect();
+        if moves && closed.len() < 4 {
+            old.gone.extend(closed.into_iter().map(|(_, title, left, right)| (title.clone(), *left, *right, now)));
+        }
+        let (ink_id, end_id, view_id) = (self.id("ink"), self.id("end"), self.id("view"));
+        if !moves {
+            self.put(ink_id, current as f32 * w);
+            self.put(end_id, view.w);
+            self.put(view_id, view.w);
+        }
+        let end = self.glide(end_id, view.w, BASE);
+        // What each one looks like: its number, the mouse on it and on its close button.
+        let mut looks: Vec<(usize, Response, bool)> = Vec::new();
+        let mut dragged = None;
         self.clip(view);
         for (i, t) in tabs.iter().enumerate() {
             let b = Rect::new(r.x + i as f32 * w - off, r.y, w, r.h);
             if b.right() < view.x || b.x > view.right() {
+                looks.push((i, Response::default(), false));
                 continue;
             }
             let on = i == current;
@@ -916,6 +981,11 @@ impl Ui<'_> {
             let drag = self.mem.active == Some(tid);
             let a = self.interact(tid, b, false);
             let (x, y) = self.input.mouse;
+            if self.input.pressed && a.held && !over_close {
+                self.mem.grab = x - b.x;
+                self.mem.grabbed = true;
+            }
+            let grabbed = self.mem.grabbed;
             let out = drag && (y < r.y - 20.0 || y > r.bottom() + 24.0 || x < -20.0 || x > self.size.0 + 20.0);
             if out && a.held && self.input.key == Some(Key::Escape) {
                 self.input.key = None;
@@ -928,10 +998,22 @@ impl Ui<'_> {
                 event = Some(TabEvent::Menu(i));
             } else if self.input.pressed && self.mouse_in(b) && !over_close && !on {
                 event = Some(TabEvent::Select(i));
-            } else if a.clicked && (over_close || self.input.action.is_some()) {
+            } else if a.clicked && (over_close && !grabbed || self.input.action.is_some()) {
                 event = Some(if over_close { TabEvent::Close(i) } else { TabEvent::Select(i) });
             }
-            if a.held && self.input.moved && !over_close && !out {
+            if a.held && grabbed && self.mem.active == Some(tid) {
+                self.mem.lifted |= (x - self.mem.grab - b.x).abs() > 4.0 && tabs.len() > 1;
+                if self.mem.lifted {
+                    dragged = Some(i);
+                    // It stays under the mouse, between the first and the last place.
+                    let left = (x - self.mem.grab - r.x + off).clamp(0.0, all - w);
+                    places[i] = (left, left + w);
+                    let (one, two) = (self.id(("left", key(i))), self.id(("right", key(i))));
+                    self.put(one, left);
+                    self.put(two, left + w);
+                }
+            }
+            if a.held && self.input.moved && grabbed && !out {
                 let to = (((self.input.mouse.0 - r.x + off) / w).max(0.0) as usize).min(tabs.len() - 1);
                 // Only once the mouse is well inside the other tab.
                 let inside = ((self.input.mouse.0 - r.x + off) / w).fract();
@@ -941,31 +1023,12 @@ impl Ui<'_> {
                     self.mem.active = Some(self.id(to));
                 }
             }
-            let top = Rect::new(b.x + 2.0, b.y + 5.0, b.w - 4.0, b.h);
-            if on {
-                self.fill(top, self.theme.radius as f32, c.editor_bg);
-                self.fill(Rect::new(top.x + space::S12, top.y, top.w - space::S24, 2.0), 1.0, c.accent);
-            } else if a.hovered {
-                self.fill(Rect { h: b.h - 10.0, ..top }, self.radius(), c.surface_2);
-            } else if i + 1 != current && i + 1 < tabs.len() {
-                self.fill(Rect::new(b.right() - 1.0, b.y + 13.0, 1.0, b.h - 24.0), 0.0, c.border);
-            }
             if over_close {
                 self.tip(close, "Close tab");
             } else {
                 self.tip(b.and(view), if t.hint.is_empty() { &t.title } else { &t.hint });
             }
-            let show_close = on || a.hovered;
-            let label = Rect::new(b.x + space::S12, b.y + 2.0, b.w - space::S12 - 32.0, b.h - 2.0);
-            self.text(label, &t.title, BODY, if on { c.text } else { c.text_2 }, 0.0);
-            if t.modified && !a.hovered {
-                self.fill(close.center(7.0, 7.0), 4.0, c.accent);
-            } else if show_close {
-                if over_close {
-                    self.fill(close, 4.0, c.surface_3);
-                }
-                self.icon(close, Icon::Close, 12.0, c.text_2);
-            }
+            looks.push((i, a, over_close));
             self.node(tid, Role::Tab, &t.title, b.and(view), |n| {
                 n.set_selected(on);
                 n.set_position_in_set(i);
@@ -980,22 +1043,107 @@ impl Ui<'_> {
             });
         }
         self.unclip();
+        // The room for them, with one that is just closing.
+        self.clip(Rect { w: view.w.max(end), ..view });
+        for (title, left, right, at) in &old.gone {
+            let left_over = rest(now - *at, LEAVE);
+            let b = Rect::new(r.x + left - off, r.y, (right - left) * left_over, r.h);
+            self.clip(b);
+            self.shift(0.0, 0.0, left_over);
+            self.text(Rect::new(b.x + space::S12, b.y + 2.0, right - left - space::S12 - 32.0, b.h - 2.0), title, BODY, c.text_2, 0.0);
+            self.unshift();
+            self.unclip();
+            self.wake_in(STEP);
+        }
+        // The one that the mouse holds lies over the others.
+        looks.sort_by_key(|l| Some(l.0) == dragged);
+        for (i, a, over_close) in looks {
+            let (left, right) = places[i];
+            let b = Rect::new(r.x + left - off, r.y, right - left, r.h);
+            if b.right() < view.x || b.x > view.right() || b.w < 1.0 {
+                continue;
+            }
+            self.tab_drawn(&tabs[i], b, self.id(("look", key(i))), &a, over_close, i == current, i + 1 < tabs.len() && i + 1 != current, dragged == Some(i));
+        }
+        // The line of the current tab goes from the old one to the new one.
+        if tabs.get(current).is_some() {
+            let to = current as f32 * w;
+            if dragged == Some(current) {
+                self.put(ink_id, places[current].0);
+            }
+            let left = if dragged == Some(current) { places[current].0 } else { self.glide(ink_id, to, BASE) };
+            let line = Rect::new(r.x + left - off + 2.0 + space::S12, r.y + 5.0, w - 4.0 - space::S24, 2.0);
+            self.fill(line, 1.0, c.accent);
+        }
+        self.unclip();
+        let titles = tabs.iter().enumerate().map(|(i, t)| (key(i), t.title.clone(), places[i].0, places[i].1)).collect();
+        self.mem.strip = Strip { run, width: r.w, end: all, tabs: titles, gone: old.gone };
         let plus = Rect::new(view.right() + 4.0, r.y + 6.0, 28.0, 28.0);
+        let by = end - view.w;
         if new {
-            if self.icon_button(plus, Icon::Plus, "New tab", false) {
+            if self.icon_button_at(plus, plus.x + by, Icon::Plus, "New tab", false) {
                 event = Some(TabEvent::New);
             }
             self.tip(plus, new_tip);
         }
         if list {
             let b = Rect::new(view.right() + if new { 36.0 } else { 4.0 }, r.y + 6.0, 28.0, 28.0);
-            if self.icon_button(b, Icon::Down, "All open tabs", false) {
+            if self.icon_button_at(b, b.x + by, Icon::Down, "All open tabs", false) {
                 event = Some(TabEvent::List);
             }
         }
         self.end();
         self.out.again |= event.is_some_and(|e| !matches!(e, TabEvent::Pull(_)));
         (view.w + buttons, event)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tab_drawn(&mut self, t: &Tab, b: Rect, id: Id, a: &Response, over_close: bool, on: bool, line: bool, held: bool) {
+        /// How long the check mark stays, and how long it comes and goes.
+        const SAVED: Duration = Duration::from_millis(900);
+        const GO: Duration = Duration::from_millis(FAST);
+        let c = self.theme.colors;
+        let top = Rect::new(b.x + 2.0, b.y + 5.0, b.w - 4.0, b.h);
+        let lift = self.glide(part(id, 4), held as u32 as f32, FAST);
+        if lift > 0.0 {
+            let s = top.scaled(self.scale);
+            self.canvas.shadow(s, self.theme.radius as f32 * self.scale, 12.0 * self.scale, (90.0 * lift) as u8);
+        }
+        if on || held {
+            self.fill(top, self.theme.radius as f32, c.editor_bg);
+        } else {
+            let rad = self.radius();
+            let quiet = Response { held: false, ..*a };
+            self.feel(id, Rect { h: b.h - 10.0, ..top }, rad, &quiet);
+            if line && !a.hovered {
+                self.fill(Rect::new(b.right() - 1.0, b.y + 13.0, 1.0, b.h - 24.0), 0.0, c.border);
+            }
+        }
+        self.clip(b);
+        let close = Rect::new(b.right() - 28.0, b.y + (b.h - 20.0) / 2.0, 20.0, 20.0);
+        let label = Rect::new(b.x + space::S12, b.y + 2.0, (b.w - space::S12 - 32.0).max(0.0), b.h - 2.0);
+        if label.w > 16.0 {
+            self.text(label, &t.title, BODY, if on { c.text } else { c.text_2 }, 0.0);
+        }
+        let now = self.input.now;
+        let since = t.saved.map(|at| now.saturating_duration_since(at)).filter(|d| *d < SAVED && !self.mem.still);
+        if t.modified && !a.hovered {
+            self.fill(close.center(7.0, 7.0), 4.0, c.accent);
+        } else if let Some(d) = since.filter(|_| !a.hovered) {
+            let left = SAVED - d;
+            let solid = (d.min(left).as_secs_f32() / GO.as_secs_f32()).min(1.0);
+            self.shift(0.0, 0.0, solid);
+            self.icon(close, Icon::Check, 8.0 + 6.0 * if d < GO { solid } else { 1.0 }, c.accent_text);
+            self.unshift();
+            let next = if d < GO || left <= GO { STEP } else { left - GO };
+            self.wake_in(next);
+        } else if (on || a.hovered) && b.w > 40.0 {
+            if over_close {
+                self.fill(close, 4.0, c.surface_3);
+            }
+            self.icon(close, Icon::Close, 12.0, c.text_2);
+        }
+        self.unclip();
     }
 
     /// A part of the status bar, right of `x`. With `click` it is a button. Returns its width.
@@ -1005,9 +1153,7 @@ impl Ui<'_> {
         let r = Rect::new(x, bar.y, w, bar.h);
         let id = self.id(("status", name));
         let a = if click { self.interact(id, r, false) } else { Response::default() };
-        if a.hovered {
-            self.fill(r.inset(0.0, 2.0), 4.0, if a.held { c.surface_3 } else { c.surface_2 });
-        }
+        self.feel(id, r.inset(0.0, 2.0), 4.0, &a);
         self.text(r, value, SMALL, if a.hovered { c.text } else { c.text_2 }, 0.5);
         self.node(id, if click { Role::Button } else { Role::Label }, name, r, |n| {
             n.set_value(value);

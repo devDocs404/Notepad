@@ -96,7 +96,7 @@ Files that Notepad can't show, such as programs and videos, are fainter in the f
 | Shortcut | Action |
 |---|---|
 | `Ctrl+N`, `Ctrl+T` | New tab |
-| `Ctrl+Shift+N` | New window (or drag a tab out of the strip) |
+| `Ctrl+Shift+N` | New window (or drag a tab out of the strip; drop it on another window's tabs to put it back) |
 | `Ctrl+Shift+T` | Reopen the tab you closed last, with its text |
 | `Ctrl+W`, `Ctrl+F4`, middle-click tab | Close tab |
 | `Ctrl+Shift+W` | Close window |

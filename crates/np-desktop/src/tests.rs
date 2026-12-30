@@ -26,6 +26,9 @@ struct Log {
     /// A copy of the moved tab goes here; without it no window opens.
     moved: Option<PathBuf>,
     at: Option<(f32, f32)>,
+    /// The mouse is over another window, which takes the tab to `moved`. What was given: dropped, session.
+    over: bool,
+    given: Vec<(bool, bool)>,
 }
 
 struct Fake(Rc<RefCell<Log>>);
@@ -43,6 +46,16 @@ impl Host for Fake {
             std::fs::copy(f.path(), to.join(f.file_name())).unwrap();
         }
         true
+    }
+    fn others(&mut self) -> bool {
+        self.0.borrow().moved.is_some()
+    }
+    fn over(&mut self) -> bool {
+        self.0.borrow().over
+    }
+    fn give(&mut self, tab: &Path, dropped: bool, session: bool) -> bool {
+        self.0.borrow_mut().given.push((dropped, session));
+        self.move_out(tab, None)
     }
     fn open_files(&mut self, _: Option<&Path>) -> Vec<PathBuf> {
         std::mem::take(&mut self.0.borrow_mut().open)
@@ -89,6 +102,14 @@ impl Drop for Test {
     }
 }
 
+fn picture(h: &Harness<App>, to: &Path) {
+    let (w, height) = h.size;
+    let mut b = b"BM".to_vec();
+    b.extend([54 + w * height * 4, 0, 54, 40, w, height.wrapping_neg(), 32 << 16 | 1, 0, 0, 0, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()));
+    b.extend(h.px.iter().flat_map(|p| p.to_le_bytes()));
+    std::fs::write(to, b).unwrap();
+}
+
 fn frame(app: &mut App, ui: &mut Ui) {
     app.frame(ui);
 }
@@ -121,6 +142,13 @@ impl Test {
     fn open(&mut self, p: &Path) {
         self.log.borrow_mut().open = vec![p.into()];
         self.h.main_key('o');
+    }
+
+    /// Opens the folder pane with the work folder.
+    fn folder(&mut self) {
+        let dir = self.dir.join("work");
+        self.h.app.set_folder(dir);
+        self.h.idle();
     }
 
     fn text(&self) -> String {
@@ -825,13 +853,78 @@ fn a_tab_moves_to_its_own_window_with_its_text() {
 }
 
 #[test]
+fn a_tab_joins_another_window_with_its_text() {
+    let mut t = Test::new("join");
+    let (a, b) = (t.file("a.txt", "one"), t.file("b.txt", "two"));
+    t.open(&a);
+    t.open(&b);
+    t.h.type_text("new ");
+    let (from, out) = (t.tab_at("b.txt"), (300.0, 300.0));
+    let drop_it = |t: &mut Test| {
+        t.h.mouse_down(from, 1);
+        t.h.mouse_move(out, true);
+        assert!(t.h.has("Let go to move it to that window"));
+        t.h.mouse_up(out);
+    };
+    // The other window did not take it: nothing is lost.
+    t.log.borrow_mut().over = true;
+    drop_it(&mut t);
+    t.h.click("OK");
+    assert_eq!((t.text().as_str(), t.h.app.tabs.len()), ("new two", 2));
+    let to = t.dir.join("moved");
+    t.log.borrow_mut().moved = Some(to.clone());
+    drop_it(&mut t);
+    assert_eq!(t.h.labels(Role::Tab), ["a.txt"]);
+    assert_eq!(t.log.borrow().given, [(true, false); 2]);
+    assert!(!t.log.borrow().acts.contains(&WindowAct::Close));
+
+    // The other window, which has the same file open.
+    let mut o = Test::new("join2");
+    o.open(&a);
+    o.open(&b);
+    o.h.app.tab_over = true;
+    o.h.idle();
+    assert!(o.h.has("Let go to add the tab here"));
+    assert!(o.h.app.add_tab(&to));
+    o.h.idle();
+    assert!(!o.h.has("Let go to add the tab here"));
+    assert_eq!(o.h.labels(Role::Tab), ["a.txt", "b.txt", "Untitled"], "the text that is not in the file has no name");
+    assert_eq!((o.text().as_str(), o.h.app.tab().modified()), ("new two", true));
+    assert!(!o.h.app.add_tab(&to), "only once");
+    let mut ids: Vec<u64> = o.h.app.tabs.iter().map(|t| t.id).collect();
+    ids.dedup();
+    assert_eq!(ids.len(), 3);
+    o.restart();
+    assert_eq!(o.text(), "new two", "it stays for the next start");
+
+    // The last tab, from the menu: its window closes, and leaves nothing for the next start.
+    std::fs::remove_dir_all(&to).unwrap();
+    t.h.send(Input { mouse: t.h.place("a.txt"), ..Input::default() });
+    let at = t.tab_at("a.txt");
+    t.h.send(Input { mouse: at, right: true, ..Input::default() });
+    t.h.click("Move to the other window");
+    assert_eq!(t.log.borrow().given.last(), Some(&(false, true)));
+    assert_eq!(t.log.borrow().acts.last(), Some(&WindowAct::Close));
+    t.restart();
+    assert_eq!(t.h.labels(Role::Tab), ["Untitled"]);
+    // A window with only an empty tab gets it in its place, and now keeps the session.
+    let session = t.dir.join("other-session");
+    t.h.app.session = None;
+    assert!(t.h.app.add_tab(&to));
+    assert_eq!(t.h.app.tabs.len(), 1);
+    t.h.type_text("x");
+    t.h.app.keep_session(session.clone());
+    assert!(!t.h.app.must_ask() && session.join("session.bin").exists());
+}
+
+#[test]
 fn an_empty_tab_moves_and_the_only_one_drags_its_window() {
     let mut t = Test::new("moveempty");
     t.h.app.settings.menu_bar = false;
     let at = t.tab_at("Untitled");
     t.h.mouse_down(at, 1);
     t.h.mouse_move((at.0, 300.0), true);
-    assert_eq!(t.log.borrow().acts, [WindowAct::Drag]);
+    assert_eq!(t.log.borrow().acts, [WindowAct::Carry]);
     t.h.mouse_up(at);
     t.keys("Mod+N");
     let to = t.dir.join("moved");
@@ -867,13 +960,7 @@ fn a_dragged_tab_stays_under_the_mouse() {
 #[ignore]
 fn pictures() {
     let to = PathBuf::from(std::env::var_os("NP_PICTURES").expect("NP_PICTURES"));
-    let save = |t: &Test, name: &str| {
-        let (w, h) = t.h.size;
-        let mut b = b"BM".to_vec();
-        b.extend([54 + w * h * 4, 0, 54, 40, w, h.wrapping_neg(), 32 << 16 | 1, 0, 0, 0, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()));
-        b.extend(t.h.px.iter().flat_map(|p| p.to_le_bytes()));
-        std::fs::write(to.join(format!("{name}.bmp")), b).unwrap();
-    };
+    let save = |t: &Test, name: &str| picture(&t.h, &to.join(format!("{name}.bmp")));
     for mode in ["dark", "light"] {
         let mut t = Test::new(&format!("pictures-{mode}"));
         t.h.app.change(|s| s.mode = mode.into());
@@ -979,5 +1066,140 @@ fn pictures() {
         t.h.idle();
         t.h.click("File");
         save(&t, &format!("{mode}-bar"));
+    }
+}
+
+/// Every movement ends in the picture that is there at once without movements, soon, and then nothing runs.
+/// With `NP_PICTURES` it also writes pictures of the way there.
+#[test]
+fn movements_end_where_they_would_without_them() {
+    type Step = fn(&mut Test);
+    fn over(t: &mut Test, label: &str) {
+        let at = t.h.place(label);
+        t.h.mouse_move(at, false);
+    }
+    // A name, what comes first, what moves, and until when (milliseconds).
+    let all: &[(&str, Step, Step, u64)] = &[
+        ("new", |t| over(t, "New tab"), |t| t.h.click("New tab"), 300),
+        ("close", |t| t.keys("Mod+N"), |t| t.keys("Mod+W"), 300),
+        ("switch", |t| t.keys("Mod+N"), |t| { let at = t.tab_at("one.txt"); t.h.mouse_down(at, 1) }, 300),
+        ("hover", |_| {}, |t| over(t, "Maximize"), 300),
+        ("press", |t| over(t, "New tab"), |t| { let at = t.h.place("New tab"); t.h.mouse_down(at, 1) }, 300),
+        ("menu", |_| {}, |t| t.h.click("Menu"), 300),
+        ("search", |_| {}, |t| t.keys("Mod+Shift+P"), 300),
+        ("question", |t| t.h.type_text("x"), |t| t.keys("Mod+W"), 300),
+        ("pane", |t| t.folder(), |t| t.h.app.state.pane = false, 300),
+        ("pane-back", |t| { t.folder(); t.h.app.state.pane = false }, |t| t.h.app.state.pane = true, 300),
+        ("pane-right", |t| { t.h.app.settings.pane_side = "right".into(); t.folder() }, |t| t.h.app.state.pane = false, 300),
+        ("find", |_| {}, |t| t.keys("Mod+F"), 300),
+        ("replace", |t| t.keys("Mod+F"), |t| t.keys("Mod+H"), 300),
+        ("find-shut", |t| t.keys("Mod+H"), |t| t.h.key(Key::Escape, Mods::default()), 300),
+        ("switches", |t| { t.keys("Mod+,"); t.h.click("Text") }, |t| t.h.click("Word wrap"), 300),
+        ("saved", |t| t.h.type_text("x"), |t| t.keys("Mod+S"), 1000),
+        ("result", |t| { t.keys("Mod+F"); t.h.type_text("line") }, |t| t.h.key(Key::Enter, Mods::default()), 450),
+    ];
+    let to = std::env::var_os("NP_PICTURES").map(PathBuf::from);
+    let to = &to;
+    let one = |(name, first, then, most): &(&str, Step, Step, u64)| {
+        let [moving, still] = [false, true].map(|still| {
+            let mut t = Test::new(&format!("move-{name}"));
+            t.h.size = (720, 420);
+            t.h.mem.still = still;
+            for f in ["one.txt", "two.txt"] {
+                let p = t.file(f, "a first line\nand a second line\nand a third line\n".repeat(20));
+                t.open(&p);
+            }
+            t.h.now += Duration::from_secs(1);
+            first(&mut t);
+            for _ in 0..3 {
+                t.h.idle_there();
+                t.h.now += Duration::from_secs(1);
+            }
+            t.h.idle_there();
+            let before = t.h.px.clone();
+            then(&mut t);
+            let (mut runs, mut last) = (0, false);
+            let mut seen = 0;
+            for ms in (0..1200).step_by(12) {
+                t.h.idle_there();
+                let soon = t.h.out.wake.is_some_and(|w| w <= t.h.now + Duration::from_millis(12));
+                // Alone it is the caret or a tip, each at its time.
+                if std::mem::replace(&mut last, soon) && soon {
+                    runs += 1;
+                    assert!(ms <= *most, "{name}: still moves after {ms} ms");
+                }
+                if let Some(to) = to.as_ref().filter(|_| !still && [36, 72].contains(&ms)) {
+                    picture(&t.h, &to.join(format!("move-{name}-{ms}.bmp")));
+                }
+                seen += (t.h.px != before) as u32;
+                t.h.now += Duration::from_millis(12);
+            }
+            assert!(seen > 0, "{name}: nothing happened");
+            assert_eq!(runs > 0, !still, "{name}: {runs} pictures");
+            // The caret blinks by the real clock; by then it has stopped.
+            t.h.now += Duration::from_secs(120);
+            t.h.idle_there();
+            t.h.idle_there();
+            t.h.px.clone()
+        });
+        let n = moving.iter().zip(&still).filter(|(a, b)| a != b).count();
+        assert_eq!(n, 0, "{name}: ends in another picture");
+    };
+    // Side by side, a few at a time: each has its own folder.
+    std::thread::scope(|s| {
+        for part in all.chunks(all.len().div_ceil(4)) {
+            s.spawn(move || part.iter().for_each(one));
+        }
+    });
+}
+
+#[test]
+fn a_held_tab_follows_the_mouse() {
+    let mut t = Test::new("lift");
+    for f in ["one.txt", "two.txt", "three.txt"] {
+        let p = t.file(f, "text");
+        t.open(&p);
+    }
+    t.h.mem.still = false;
+    let (from, to) = (t.tab_at("one.txt"), t.tab_at("three.txt"));
+    t.h.mouse_down(from, 1);
+    for i in 1..=10 {
+        t.h.now += Duration::from_millis(16);
+        t.h.mouse_move((from.0 + (to.0 - from.0) * i as f32 / 10.0, from.1), true);
+        if let Some(dir) = std::env::var_os("NP_PICTURES").filter(|_| i == 5) {
+            picture(&t.h, &PathBuf::from(dir).join("move-drag.bmp"));
+        }
+    }
+    t.h.mouse_up(to);
+    let names: Vec<String> = t.h.app.tabs.iter().map(|t| t.title()).collect();
+    assert_eq!(names.last().map(String::as_str), Some("one.txt"), "{names:?}");
+    t.h.now += Duration::from_secs(1);
+    t.h.idle_there();
+    let a = t.h.px.clone();
+    t.h.mem.still = true;
+    t.h.idle_there();
+    assert!(a == t.h.px, "the tabs came to rest in their places");
+}
+
+/// How long one picture takes while the folder pane slides, in a big window.
+#[test]
+#[ignore = "speed, in release: cargo test --release -p np-desktop picture_time -- --ignored --nocapture"]
+fn picture_time() {
+    let mut t = Test::new("speed");
+    let p = t.file("one.md", "Some words of a line that is as long as most lines are.\n".repeat(2000));
+    t.open(&p);
+    for size in [(1000, 700), (1920, 1080), (3840, 2160)] {
+        t.h.size = size;
+        t.h.idle_there();
+        t.h.mem.still = false;
+        t.folder();
+        t.h.idle_there();
+        t.h.app.state.pane = false;
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            t.h.idle_there();
+            t.h.now += Duration::from_millis(8);
+        }
+        println!("{size:?}: {:.1} ms a picture", start.elapsed().as_secs_f32() * 50.0);
     }
 }

@@ -35,6 +35,12 @@ const NEW_WINDOW: &str = "--new-window";
 /// With a new window: the folder of the tab that moves there, and where on the screen, in pixels.
 const TAB: &str = "--tab=";
 const AT: &str = "--at=";
+/// How a window gives a tab to another one: this, then its folder. With the second one the session is free too.
+#[cfg(windows)]
+const GIVEN: [&str; 2] = ["t\n", "s\n"];
+/// The part of a window to drop a tab on: the row of tabs and a little more.
+#[cfg(windows)]
+const TOP: f32 = 56.0;
 
 /// What comes in beside the window's own events.
 enum Event {
@@ -46,6 +52,8 @@ enum Event {
     /// A later start of the program: what `handed` wrote.
     #[cfg(windows)]
     Handed(String),
+    #[cfg(windows)]
+    Join(suite_platform::Join),
 }
 
 impl From<accesskit_winit::Event> for Event {
@@ -72,6 +80,9 @@ struct Shared {
     close: bool,
     /// See `App::must_ask`.
     ask: bool,
+    /// Which windows belong together: those with the same tabs folder.
+    #[cfg(windows)]
+    id: String,
 }
 
 struct System(Rc<RefCell<Shared>>);
@@ -86,6 +97,19 @@ fn parent(w: &Option<Arc<Window>>) -> Option<&dyn dialog::Parent> {
     w.as_ref().map(|w| &**w as &dyn dialog::Parent)
 }
 
+/// Waits until the other window took the tab. `gone`: it can't any more. True once it has it.
+fn taken(tab: &Path, mut gone: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    while !tab.join(TAKEN).exists() {
+        if start.elapsed() > Duration::from_secs(5) || gone() {
+            // Without the list the other window can't take it any more. When it is gone, it just did.
+            return std::fs::rename(tab.join("session.bin"), tab.join("back")).is_err() && tab.join(TAKEN).exists();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
 fn text<T>(r: std::io::Result<T>) -> Result<T, String> {
     r.map_err(|e| e.to_string())
 }
@@ -93,8 +117,10 @@ fn text<T>(r: std::io::Result<T>) -> Result<T, String> {
 impl Host for System {
     fn window(&mut self, act: WindowAct) {
         let Some(w) = System::window(self) else { return };
+        #[cfg(windows)]
+        suite_platform::carry(&*w, act == WindowAct::Carry);
         match act {
-            WindowAct::Drag => drop(w.drag_window()),
+            WindowAct::Drag | WindowAct::Carry => drop(w.drag_window()),
             WindowAct::Resize(x, y) => {
                 use ResizeDirection::*;
                 let to = match (x, y) {
@@ -133,15 +159,28 @@ impl Host for System {
             }
         }
         let Ok(mut child) = c.spawn() else { return false };
-        let start = Instant::now();
-        while !tab.join(TAKEN).exists() {
-            if start.elapsed() > Duration::from_secs(5) || child.try_wait().is_ok_and(|e| e.is_some()) {
-                // Without the list the new window can't take it any more. When it is gone, it just did.
-                return std::fs::rename(tab.join("session.bin"), tab.join("back")).is_err() && tab.join(TAKEN).exists();
-            }
-            std::thread::sleep(Duration::from_millis(5));
+        taken(tab, || child.try_wait().is_ok_and(|e| e.is_some()))
+    }
+    #[cfg(windows)]
+    fn others(&mut self) -> bool {
+        System::window(self).is_some_and(|w| suite_platform::others(&*w, &self.0.borrow().id))
+    }
+    #[cfg(windows)]
+    fn over(&mut self) -> bool {
+        System::window(self).is_some_and(|w| suite_platform::over(&*w, &self.0.borrow().id, TOP))
+    }
+    #[cfg(windows)]
+    fn leave(&mut self) {
+        if let Some(w) = System::window(self) {
+            suite_platform::leave(&*w);
         }
-        true
+    }
+    #[cfg(windows)]
+    fn give(&mut self, tab: &Path, dropped: bool, session: bool) -> bool {
+        let Some(w) = System::window(self) else { return false };
+        let text = format!("{}{}", GIVEN[session as usize], tab.display());
+        let id = self.0.borrow().id.clone();
+        suite_platform::give(&*w, &id, dropped, &text) && taken(tab, || false)
     }
     fn open_files(&mut self, dir: Option<&Path>) -> Vec<PathBuf> {
         dialog::open(parent(&System::window(self)), dir, true)
@@ -215,9 +254,14 @@ fn unhanded(text: &str) -> (Vec<PathBuf>, Option<Encoding>) {
 
 struct Shell {
     app: App,
-    /// Which windows belong together: those with the same tabs folder.
+    /// The session's folder, and its lock while this window has it.
     #[cfg(windows)]
-    id: String,
+    session: PathBuf,
+    #[cfg(windows)]
+    lock: Option<lock::Lock>,
+    /// The window that had the session gave its last tab to this one and closes: wait for the lock until then.
+    #[cfg(windows)]
+    adopt: Option<Instant>,
     /// Where the window opens, when a tab was dropped there.
     at: Option<(i32, i32)>,
     shared: Rc<RefCell<Shared>>,
@@ -452,7 +496,10 @@ impl ApplicationHandler<Event> for Shell {
                 !shared.try_borrow().is_ok_and(|s| s.ask)
             });
             let proxy = self.proxy.clone();
-            suite_platform::on_handed_over(&*w, &self.id, move |text| _ = proxy.send_event(Event::Handed(text)));
+            let id = self.shared.borrow().id.clone();
+            suite_platform::on_handed_over(&*w, &id, move |text| _ = proxy.send_event(Event::Handed(text)));
+            let proxy = self.proxy.clone();
+            suite_platform::on_join(&*w, &id, TOP, move |j| _ = proxy.send_event(Event::Join(j)));
         }
         if self.app.state.maximized {
             w.set_maximized(true);
@@ -499,7 +546,24 @@ impl ApplicationHandler<Event> for Shell {
                 return self.redraw();
             }
             #[cfg(windows)]
+            Event::Join(suite_platform::Join::Over(on)) => {
+                self.app.tab_over = on;
+                return self.redraw();
+            }
+            #[cfg(windows)]
+            Event::Join(suite_platform::Join::Dropped) => {
+                self.app.join_other(self.app.tab().id, true);
+                self.redraw();
+                return self.leave_if_closed(el);
+            }
+            #[cfg(windows)]
             Event::Handed(text) => {
+                if let Some(k) = GIVEN.iter().position(|g| text.starts_with(g)) {
+                    if self.app.add_tab(Path::new(&text[GIVEN[k].len()..])) && k == 1 && self.lock.is_none() {
+                        self.adopt = Some(Instant::now() + Duration::from_secs(5));
+                    }
+                    return self.redraw();
+                }
                 let (files, forced) = unhanded(&text);
                 self.app.open_from_outside(&files, forced);
                 return self.redraw();
@@ -519,6 +583,20 @@ impl ApplicationHandler<Event> for Shell {
         if self.wake.is_some_and(|t| t <= Instant::now()) {
             self.wake = None;
             self.redraw();
+        }
+        #[cfg(windows)]
+        if let Some(end) = self.adopt {
+            self.lock = lock::take(&self.session.join("lock"));
+            if self.lock.is_some() {
+                self.app.keep_session(self.session.clone());
+            }
+            if self.lock.is_some() || Instant::now() > end {
+                self.adopt = None;
+                self.redraw();
+            } else {
+                let soon = Instant::now() + Duration::from_millis(30);
+                self.wake = Some(self.wake.map_or(soon, |t| t.min(soon)));
+            }
         }
         el.set_control_flow(self.wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
@@ -575,6 +653,8 @@ impl ApplicationHandler<Event> for Shell {
                 let k = self.window.as_ref().map_or(1.0, |w| w.0.scale_factor());
                 self.mouse = ((position.x / k) as f32, (position.y / k) as f32);
                 self.next.moved = true;
+                // Else the other window would have the mouse.
+                self.app.tab_over = false;
                 self.redraw();
             }
             WindowEvent::CursorLeft { .. } if !self.down => {
@@ -705,9 +785,13 @@ pub fn run() {
             }
         }
     }
-    let shared = Rc::new(RefCell::new(Shared::default()));
+    let shared = Rc::new(RefCell::new(Shared {
+        #[cfg(windows)]
+        id,
+        ..Shared::default()
+    }));
     let fonts = Fonts::new(&[SANS, MONO], suite_theme::font::SANS, suite_theme::font::MONO);
-    let mut app = App::new(config, lock.is_some().then_some(session), fonts, true, Box::new(System(shared.clone())));
+    let mut app = App::new(config, lock.is_some().then(|| session.clone()), fonts, true, Box::new(System(shared.clone())));
     if let Some(dir) = &moved {
         if !app.take_tab(dir) {
             return;
@@ -734,13 +818,21 @@ pub fn run() {
     let mut shell = Shell {
         app,
         #[cfg(windows)]
-        id,
+        session,
+        #[cfg(windows)]
+        lock,
+        #[cfg(windows)]
+        adopt: None,
         at,
         shared,
         proxy,
         window: None,
         clip: Clip(SystemClipboard::new()),
-        mem: Memory::default(),
+        mem: {
+            let mut m = Memory::default();
+            m.still = suite_platform::reduced_motion();
+            m
+        },
         mods: Mods::default(),
         next: Input::default(),
         mouse: Input::default().mouse,

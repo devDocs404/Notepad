@@ -49,6 +49,9 @@ impl App {
         let q = self.find.query.clone();
         if let Some(d) = self.text_mut() {
             let found = d.editor.find(&q, back);
+            if matches!(found, Found::Hit | Found::Wrapped) {
+                d.editor.pulse();
+            }
             self.found(found);
         }
     }
@@ -182,10 +185,10 @@ fn toggle(ui: &mut Ui, r: Rect, label: &str, text: &str, on: bool) -> bool {
     let id = ui.id(label);
     let a = ui.interact(id, r, true);
     let c = ui.theme.colors;
-    if on || a.hovered {
-        ui.fill(r, ui.radius(), if on { c.selection } else { c.surface_2 });
-    }
+    let rad = ui.radius();
+    ui.feel(id, r, rad, &a);
     if on {
+        ui.fill(r, rad, c.selection);
         ui.frame(r, ui.radius(), c.accent);
     }
     ui.text(r, text, SMALL, if on { c.accent_text } else { c.text_2 }, 0.5);

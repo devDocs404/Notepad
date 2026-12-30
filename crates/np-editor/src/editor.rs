@@ -169,6 +169,8 @@ pub struct Editor {
     ligatures: bool,
     digit_w: f32,
     marks: Option<search::Marks>,
+    /// The next frame starts the pulse; how much is left of it.
+    pulse: (bool, f32),
     counted: Option<(u64, Query, usize)>,
     /// The bracket at the caret and its partner, for a revision and a caret.
     brackets: Option<(u64, usize, Pair)>,
@@ -218,6 +220,7 @@ impl Editor {
             ligatures: true,
             digit_w: 0.0,
             marks: None,
+            pulse: (false, 0.0),
             counted: None,
             brackets: None,
             given: Vec::new(),
@@ -1353,6 +1356,23 @@ impl Editor {
                     }
                 }
             }
+        }
+        if self.pulse.1 > 0.0 && !sel.is_empty() {
+            // Rings that grow out of the result and fade.
+            let old = out.opacity((255.0 * self.pulse.1.sqrt()) as u8);
+            let grow = (1.0 - self.pulse.1) * 9.0 * self.scale;
+            for Shown { p, shape: para, y } in &shown {
+                if sel.start > p.end || sel.end <= p.start {
+                    continue;
+                }
+                for (i, row) in para.rows.iter().enumerate() {
+                    for (a, b) in boxes(row, p.start, std::slice::from_ref(&sel)) {
+                        let r = Rect::new(x + a, y + i as f32 * self.row_h, b - a, self.row_h);
+                        out.frame(r.inset(-grow, -grow), 3.0 * self.scale + grow, 2.0 * self.scale, c.accent);
+                    }
+                }
+            }
+            out.opacity(old);
         }
         let hidden = self.preedit.as_ref().is_some_and(|e| e.caret.is_none());
         if self.caret_shows(now) && !hidden {
