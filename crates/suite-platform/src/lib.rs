@@ -7,6 +7,7 @@ pub mod lock;
 #[cfg(target_os = "macos")]
 pub mod macos;
 mod print;
+pub mod spell;
 mod update;
 
 #[cfg(unix)]

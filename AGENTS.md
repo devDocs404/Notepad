@@ -9,13 +9,13 @@ Text editor and document viewer in Rust. Classic Notepad behaviour, own interfac
 | `src/app/` | `files.rs`, `find.rs`, `folder.rs`, `paint.rs` |
 | `src/chrome.rs`, `status.rs`, `gutter.rs` | Title bar, menu bar, status bar, line numbers |
 | `src/content_dialog.rs`, `dialogs.rs`, `filedlg.rs` | Dialogs, Open/Save |
-| `crates/np-core/` | Everything without windows, for all systems: `text`, `lines`, `encoding`, `json`, `undo`, `session`, `fuzzy` (Quick Open), `filekind` (binary check) |
-| `crates/np-desktop/` | The app for Windows, macOS and Linux (built as `notepad-next`, shipped on Windows as `Notepad.exe`): `app` state and layout, `commands` commands, menus and keys, `files` tabs and saving, `folder`, `find`, `settings`, `settings_tab`, `window` the real window, `takeover` tabs and settings of the classic app and the preview, `tests` whole-app tests |
-| `crates/np-editor/` | Its editor widget: `doc` text and undo, `editor` view and input, `editor/access` screen readers, `editor/search` |
+| `crates/np-core/` | Everything without windows, for all systems: `text`, `lines`, `encoding`, `json`, `undo`, `session`, `fuzzy` (Quick Open), `filekind` (binary check), `words` (words to spell-check and to suggest) |
+| `crates/np-desktop/` | The app for Windows, macOS and Linux (built as `notepad-next`, shipped on Windows as `Notepad.exe`): `app` state and layout, `commands` commands, menus and keys, `files` tabs and saving, `folder`, `find`, `settings`, `settings_tab`, `spell` the checker's thread, `suggest` corrections and word suggestions, `window` the real window, `takeover` tabs and settings of the classic app and the preview, `tests` whole-app tests |
+| `crates/np-editor/` | Its editor widget: `doc` text and undo, `editor` view and input, `editor/access` screen readers, `editor/search`, `editor/spelling` marks |
 | `crates/np-viewers/` | Its viewers: Markdown, images, PDF, tables, Word, RTF, ZIP. `sys/` per system |
 | `crates/np-core/src/buffer.rs` | Its text buffer for large files |
 | `crates/suite-ui/` | Widgets for any app: `ui` input and focus, `widgets`, `motion` small movements, `canvas`, `text`, `harness` tests without a window. A copy: edit `design-system/rust/suite-ui`, like suite-theme |
-| `crates/suite-platform/` | Dialogs, printing, one instance, updates, for any app |
+| `crates/suite-platform/` | Dialogs, printing, one instance, updates, spell checker (Windows), for any app |
 | `crates/np-core/src/sys/` | What differs per system: `windows.rs`, `portable.rs` |
 | `crates/np-core/src/syntax.rs`, `highlight.rs` | Colours in the editor, in preview code blocks |
 | `crates/np-core/src/markdown.rs`, `mdhtml.rs`, `frontmatter.rs`; `src/preview.rs` | Markdown preview |

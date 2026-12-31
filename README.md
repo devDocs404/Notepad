@@ -60,7 +60,7 @@ Since 0.18 this is a new app with its own interface. The classic app (up to 0.17
 
 ### Markdown preview
 
-`Ctrl+Shift+M` shows a `.md` file as a formatted page, `Ctrl+Alt+M` shows the page beside the text. It follows as you type and scroll, unsaved changes included.
+A `.md` file opens as a formatted page; Settings can turn that off. `Ctrl+Shift+M` switches between the page and the text, `Ctrl+Alt+M` shows them side by side. It follows as you type and scroll, unsaved changes included.
 
 ![Markdown text with its preview beside it](docs/screenshots/markdown-preview.png)
 
@@ -69,6 +69,12 @@ Since 0.18 this is a new app with its own interface. The classic app (up to 0.17
 - Supports safe GitHub HTML elements including `<p align="center">`, `<img>`, collapsible `<details>`, `<kbd>`, `<sub>`, and `<sup>`.
 - External links open in the default browser; relative `.md` links open in a new tab.
 - Offline by design: local images render from disk, while remote image URLs display alt text without making network requests.
+
+### Spelling and word suggestions
+
+- Misspelled words get a wavy line, checked offline by Windows. Click one for corrections, *Add to dictionary* and *Ignore*. Code is not checked.
+- While you type, words from the text and common English words are offered: `Tab` takes one, `Esc` closes the list.
+- Both have a switch in the *Tools* menu and in Settings.
 
 ### Document & Media Preview
 
@@ -109,6 +115,7 @@ Files that Notepad can't show, such as programs and videos, are fainter in the f
 | `F3` / `Shift+F3` | Find next / previous |
 | `F5` | Time and date |
 | `Ctrl+D` | Duplicate line |
+| `Ctrl+.` | Correct the word at the cursor |
 | `Shift+Alt+F` | Format JSON |
 | `Alt+Z` | Word wrap (text and code files each remember their own) |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0`, `Ctrl+Wheel` | Zoom in / out / reset |
@@ -178,7 +185,8 @@ Measured on Windows 11 (0.18.0, middle of 5 runs):
 - *Page setup*, *Pin to jump list* and the import of Windows Notepad's pinned files, which the classic app had, are gone. The page margins are fixed.
 - NUL characters in a file show as spaces and are saved as spaces.
 - The preview shows no pictures from the internet, only their description.
-- Left out on purpose: formatting toolbar, Copilot and spell check.
+- Spell check works on Windows only so far.
+- Left out on purpose: formatting toolbar and Copilot.
 
 ## Build from source
 

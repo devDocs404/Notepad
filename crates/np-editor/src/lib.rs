@@ -9,6 +9,6 @@ mod editor;
 mod find;
 pub mod keys;
 
-pub use editor::Editor;
+pub use editor::{Editor, Spelling};
 pub use find::{Found, Query};
 pub use keys::Cmd;

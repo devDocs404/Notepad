@@ -1,6 +1,6 @@
 [package]
 name = "np-desktop"
-version = "0.21.0"
+version = "0.22.0"
 edition = "2021"
 description = "Notepad for Windows, macOS and Linux: the new interface."
 license = "MIT"

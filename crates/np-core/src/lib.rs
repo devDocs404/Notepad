@@ -17,6 +17,7 @@ pub mod syntax;
 mod sys;
 pub mod text;
 pub mod undo;
+pub mod words;
 
 #[cfg(test)]
 mod invariants;

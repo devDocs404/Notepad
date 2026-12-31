@@ -74,6 +74,14 @@ pub trait Host {
     fn time_date(&mut self) -> String;
     /// A file was opened or saved: for the system's own list of recent files.
     fn opened(&mut self, _: &Path) {}
+    /// How to make the system's spell checker, on another thread. None: there is none.
+    fn speller(&mut self) -> Option<crate::spell::Make> {
+        None
+    }
+    /// Does the user write English?
+    fn english(&self) -> bool {
+        true
+    }
     /// The newest release and its page, asked for in the background.
     fn latest(&mut self) -> Option<Receiver<Result<(String, String), String>>>;
 }
@@ -108,6 +116,10 @@ pub enum Act {
     Reveal(PathBuf),
     Copy(String),
     External(String),
+    /// Put this in place of the word there.
+    Correct(std::ops::Range<usize>, String),
+    AddWord(String),
+    IgnoreWord(String),
 }
 
 /// A question with one line of text as its answer.
@@ -221,17 +233,25 @@ pub struct App {
     /// The search of the Settings tab, and its open page.
     pub(crate) settings_query: String,
     pub(crate) settings_page: usize,
+    pub(crate) speller: Option<Rc<crate::spell::Speller>>,
+    pub(crate) english: bool,
+    pub(crate) suggest: crate::suggest::Suggest,
 }
 
 impl App {
     /// Reads the settings in `config`. `session`: the folder of the open tabs.
-    pub fn new(config: PathBuf, session: Option<PathBuf>, fonts: Fonts, system_dark: bool, host: Box<dyn Host>) -> App {
+    pub fn new(config: PathBuf, session: Option<PathBuf>, fonts: Fonts, system_dark: bool, mut host: Box<dyn Host>) -> App {
         let read = |f: &str| std::fs::read_to_string(config.join(f)).unwrap_or_default();
         let settings = Settings::parse(&read("settings.toml"));
         let state = State::parse(&read("state.toml"));
         let keys = Keymap::parse(&read("keys.toml"));
         let now = Instant::now();
+        let speller = host.speller().map(|m| Rc::new(crate::spell::Speller::new(m)));
+        let english = host.english();
         let mut app = App {
+            speller,
+            english,
+            suggest: Default::default(),
             tabs: Vec::new(),
             current: 0,
             find: FindBar::new(&state),
@@ -434,6 +454,8 @@ impl App {
             Command::Wrap => s.wrap,
             Command::LineNumbers => s.line_numbers,
             Command::Syntax => s.syntax,
+            Command::Spelling => s.spelling,
+            Command::SuggestWords => s.suggest_words,
             Command::StatusBar => s.status_bar,
             Command::MenuBar => s.menu_bar,
             Command::FolderPane => self.state.pane,
@@ -450,6 +472,10 @@ impl App {
         let t = self.tab();
         let text = t.text().is_some();
         match c {
+            // The text does not show, so nobody would see what changed.
+            Undo | Redo | Cut | Paste | Delete | TimeDate | Duplicate | CorrectWord if self.only_preview() => false,
+            Spelling => self.speller.as_ref().is_some_and(|s| s.works()),
+            CorrectWord => text && self.settings.spelling && self.can(Spelling),
             Undo | Redo | Cut | Paste | Delete | TimeDate | Duplicate | FormatJson => t.text().is_some_and(|d| !d.read_only),
             Copy | SelectAll | Find | FindNext | FindPrevious | Goto | Print => text,
             Replace => t.text().is_some_and(|d| !d.read_only),
@@ -465,9 +491,16 @@ impl App {
 
     pub fn run(&mut self, c: Command, ui: &mut Ui) {
         if !self.can(c) {
+            if c.is_edit() && self.only_preview() {
+                self.say_preview();
+            }
             return;
         }
         use Command::*;
+        // These work in the text, so it has to show.
+        if matches!(c, Command::Find | Replace | FindNext | FindPrevious | Goto) && self.only_preview() {
+            self.toggle_preview(Show::Full);
+        }
         match c {
             New => self.new_tab(),
             NewWindow => self.host.window(WindowAct::New),
@@ -476,7 +509,7 @@ impl App {
             Open => {
                 let dir = self.dir();
                 for p in self.host.open_files(dir.as_deref()) {
-                    self.open_path(&p, None);
+                    self.open_file(&p, None);
                 }
             }
             OpenFolder => {
@@ -523,6 +556,13 @@ impl App {
                 }
             }
             FormatJson => self.format_json(),
+            Spelling => self.change(|s| s.spelling = !s.spelling),
+            SuggestWords => self.change(|s| s.suggest_words = !s.suggest_words),
+            CorrectWord => {
+                if !self.correct_here(true) {
+                    self.say("The word at the cursor is not marked as misspelled.");
+                }
+            }
             ZoomIn => self.zoom(self.tab().zoom + 10),
             ZoomOut => self.zoom(self.tab().zoom - 10),
             ZoomReset => self.zoom(100),
@@ -715,6 +755,19 @@ impl App {
                 self.report(r);
             }
             Act::Copy(t) => ui.clip.set(t),
+            Act::Correct(r, with) => self.correct(r, &with),
+            Act::AddWord(w) => {
+                if let Some(s) = &self.speller {
+                    s.add(&w);
+                    self.say(format!("“{w}” is in your dictionary now."));
+                }
+            }
+            Act::IgnoreWord(w) => {
+                if let Some(s) = &self.speller {
+                    s.ignore(&w);
+                    self.say(format!("“{w}” is ignored until you close Notepad."));
+                }
+            }
             Act::External(t) => {
                 let r = self.host.external(&t);
                 self.report(r);
@@ -773,6 +826,10 @@ impl App {
             (Command::ReopenTab, _) => "You have not closed a tab yet.",
             (Command::SplitPreview, Body::Text(_)) => "Only for Markdown files (.md).",
             (Command::Preview, Body::Text(_)) => "Only for Markdown, table and RTF files.",
+            (Command::Spelling, _) if cfg!(windows) => "Windows has no dictionary for your language yet.",
+            (Command::Spelling, _) => "Only on Windows so far.",
+            (Command::CorrectWord, Body::Text(_)) if !self.settings.spelling || !self.can(Command::Spelling) => "Turn on Check spelling first.",
+            (_, Body::Text(_)) if self.only_preview() => "Show the text first: this is only its preview.",
             (Command::FollowTail, Body::Text(_)) => "Save the text as a file first.",
             (_, Body::Text(d)) if d.read_only => "This view can't be changed.",
             _ => "Only while a text is open in this tab.",
@@ -1122,6 +1179,9 @@ impl App {
         self.poll(ui);
         let clicked = ui.input.pressed || ui.input.key.is_some();
         self.edges(ui);
+        if self.overlay.is_none() {
+            self.popup_input(ui);
+        }
         if self.overlay.is_none() && self.capture.is_none() {
             self.shortcuts(ui);
             if ui.input.mods.main() && ui.input.wheel.1 != 0.0 && self.tab().text().is_some() {
@@ -1235,6 +1295,7 @@ impl App {
             self.status_bar(ui, r);
         }
         ui.enabled = true;
+        self.popup(ui);
         if let Some(over) = self.pulled {
             let note = if over { "Let go to move it to that window" } else { "Let go to open it in a new window" };
             let (w, h) = (ui.measure(note, BODY, None).0 + space::S24, 32.0);
@@ -1261,12 +1322,19 @@ impl App {
         }
         if ui.out.again || self.overlay.is_none() && ui.mem.focus.is_none() {
             self.focus_text |= ui.mem.focus.is_none();
-            ui.out.again |= self.focus_text && self.tab().text().is_some_and(|d| d.show != Show::Full);
+            ui.out.again |= self.focus_text && self.tab().text().is_some();
+        }
+        // The words that this picture asked about.
+        if self.speller.as_ref().is_some_and(|s| s.waits()) {
+            ui.wake_in(Duration::from_millis(15));
         }
     }
 
     fn poll(&mut self, ui: &mut Ui) {
         const POLL: Duration = Duration::from_millis(40);
+        if let Some(Err(e)) = self.speller.as_ref().map(|s| s.poll()) {
+            self.say(format!("Couldn't add the word to the dictionary: {e}"));
+        }
         if let Some(rx) = &self.files_of {
             match rx.try_recv() {
                 Ok(files) => {
@@ -1436,6 +1504,16 @@ impl App {
         if search {
             ui.tip(find, &self.tip(Command::Palette, "Search files and commands"));
         }
+        if search && self.tab().is_markdown() {
+            let page = self.tab().text().is_some_and(|d| d.show != Show::Text);
+            let b = r.take_right(36.0).center(30.0, 30.0);
+            let (icon, label) = if page { (Icon::Pencil, "Edit the text") } else { (Icon::Eye, "Show the finished page") };
+            let c = if self.tab().text().is_some_and(|d| d.show == Show::Split) { Command::SplitPreview } else { Command::Preview };
+            if ui.icon_button(b, icon, label, false) {
+                self.run(c, ui);
+            }
+            ui.tip(b, &self.tip(c, label));
+        }
         // Some room is always left to move the window by.
         let room = Rect { w: (r.w - 48.0).max(100.0), ..r };
         let tabs: Vec<suite_ui::Tab> = self.tabs.iter().map(|t| suite_ui::Tab { title: t.title(), hint: t.path.as_ref().map_or(String::new(), |p| p.to_string_lossy().into_owned()), modified: t.modified(), key: t.id, saved: t.saved }).collect();
@@ -1555,6 +1633,14 @@ impl App {
                 parts.push(("Zoom".into(), format!("{}%", t.zoom), Some(Act::Run(Command::ZoomReset))));
                 parts.push(("Position".into(), format!("Ln {line}, Col {col}"), Some(Act::Run(Command::Goto))));
                 parts.extend(words.map(|w| ("Words".into(), w, None)));
+                if t.is_markdown() {
+                    let now = match d.show {
+                        Show::Full => "Preview",
+                        Show::Split => "Side by side",
+                        Show::Text => "Text",
+                    };
+                    parts.push(("View".into(), now.into(), Some(Act::Run(if d.show == Show::Split { Command::SplitPreview } else { Command::Preview }))));
+                }
             }
             Body::View(v) => parts.extend(v.status().into_iter().rev().map(|(n, v)| (n, v, None))),
             _ => {}
@@ -1574,6 +1660,8 @@ impl App {
                 "Encoding" => "How the file stores its letters. Click to change it.".into(),
                 "Line ends" => "How the file marks the end of a line. Click to change it.".into(),
                 "Zoom" => self.tip(Command::ZoomReset, "Back to normal size"),
+                "View" if value == "Text" => self.tip(Command::Preview, "Show the finished page"),
+                "View" => self.tip(if value == "Preview" { Command::Preview } else { Command::SplitPreview }, "Edit the text"),
                 "Position" => self.tip(Command::Goto, "Go to a line"),
                 _ => String::new(),
             };

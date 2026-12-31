@@ -725,6 +725,92 @@ unsafe fn advances(hdc: HDC, s: &str) -> Vec<f32> {
     out
 }
 
+// ------------------------------------------------------------ spelling
+
+/// The user's languages, such as "en-IN": the region's first, then those of Windows itself.
+pub fn languages() -> Vec<String> {
+    use windows_sys::Win32::Globalization::{GetUserDefaultLocaleName, GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
+    let mut b = [0u16; 512];
+    let n = unsafe { GetUserDefaultLocaleName(b.as_mut_ptr(), b.len() as i32) }.max(1) as usize - 1;
+    let mut all = vec![String::from_utf16_lossy(&b[..n])];
+    let (mut count, mut len) = (0, b.len() as u32);
+    if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, b.as_mut_ptr(), &mut len) } != 0 {
+        all.extend(b[..len as usize].split(|&u| u == 0).map(String::from_utf16_lossy));
+    }
+    let mut seen = Vec::new();
+    all.retain(|l| !l.is_empty() && !seen.contains(l) && { seen.push(l.clone()); true });
+    all
+}
+
+/// The checkers of the user's languages. A word is right when one of them knows it.
+struct Spelling {
+    all: Vec<(crate::spell::Script, windows::Win32::Globalization::ISpellChecker)>,
+    /// Last: the checkers go before COM does.
+    _com: Com,
+}
+
+pub fn spell_checker() -> Option<Box<dyn crate::spell::Checker>> {
+    use windows::Win32::Globalization::{ISpellCheckerFactory, SpellCheckerFactory};
+    let com = Com::new();
+    let factory: ISpellCheckerFactory = unsafe { CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_ALL) }.ok()?;
+    let mut all = Vec::new();
+    for l in languages() {
+        let Some(script) = crate::spell::Script::of_language(&l) else { continue };
+        let tag = HSTRING::from(&l);
+        if unsafe { factory.IsSupported(&tag) }.is_ok_and(|b| b.as_bool()) {
+            all.extend(unsafe { factory.CreateSpellChecker(&tag) }.ok().map(|c| (script, c)));
+        }
+    }
+    (!all.is_empty()).then(|| Box::new(Spelling { all, _com: com }) as _)
+}
+
+impl Spelling {
+    fn of(&self, word: &str) -> impl Iterator<Item = &windows::Win32::Globalization::ISpellChecker> {
+        let script = crate::spell::Script::of_word(word);
+        self.all.iter().filter(move |c| Some(c.0) == script).map(|c| &c.1)
+    }
+}
+
+impl crate::spell::Checker for Spelling {
+    fn wrong(&self, word: &str) -> bool {
+        let text = HSTRING::from(word);
+        let mut any = false;
+        for c in self.of(word) {
+            let mut first = None;
+            let known = unsafe { c.Check(&text).map(|e| e.Next(&mut first)) };
+            if known.is_err() || first.is_none() {
+                return false;
+            }
+            any = true;
+        }
+        any
+    }
+
+    fn suggest(&self, word: &str) -> Vec<String> {
+        let text = HSTRING::from(word);
+        let mut out = Vec::new();
+        for c in self.of(word) {
+            let Ok(list) = (unsafe { c.Suggest(&text) }) else { continue };
+            loop {
+                let (mut one, mut n) = ([windows_core::PWSTR::null()], 0);
+                let _ = unsafe { list.Next(&mut one, Some(&mut n)) };
+                if n == 0 || one[0].is_null() {
+                    break;
+                }
+                let s = unsafe { one[0].to_string() };
+                unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(one[0].0 as _)) };
+                out.extend(s.ok().filter(|s| s != word && !out.contains(s)));
+            }
+        }
+        out
+    }
+
+    fn add(&self, word: &str) -> std::result::Result<(), String> {
+        let text = HSTRING::from(word);
+        self.of(word).try_for_each(|c| unsafe { c.Add(&text) }.map_err(|e| e.message()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

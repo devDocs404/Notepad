@@ -33,6 +33,26 @@ struct Log {
 
 struct Fake(Rc<RefCell<Log>>);
 
+/// Knows three mistakes, and one rare word.
+struct Words;
+
+impl suite_platform::spell::Checker for Words {
+    fn wrong(&self, word: &str) -> bool {
+        ["recieve", "teh", "wrold"].contains(&word)
+    }
+    fn suggest(&self, word: &str) -> Vec<String> {
+        let of = match word {
+            "recieve" => &["receive", "relieve"][..],
+            "xylo" => &["xylophone", "silo"],
+            _ => &[],
+        };
+        of.iter().map(|w| w.to_string()).collect()
+    }
+    fn add(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 impl Host for Fake {
     fn window(&mut self, act: WindowAct) {
         self.0.borrow_mut().acts.push(act);
@@ -79,6 +99,9 @@ impl Host for Fake {
     fn print(&mut self, title: &str, text: &str, _: &str, _: f32, _: bool) -> Result<bool, String> {
         self.0.borrow_mut().said.push(format!("print {title}: {text}"));
         Ok(true)
+    }
+    fn speller(&mut self) -> Option<crate::spell::Make> {
+        Some(Box::new(|| Some(Box::new(Words) as _)))
     }
     fn time_date(&mut self) -> String {
         "12:00 1/2/2026".into()
@@ -160,6 +183,33 @@ impl Test {
         let n = self.h.out.tree.iter().find(|n| n.1.role() == Role::Tab && n.1.label() == Some(name)).expect(name);
         let b = n.1.bounds().unwrap();
         (((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+    }
+
+    /// Until the speller has answered everything.
+    fn answers(&mut self) {
+        for _ in 0..500 {
+            self.h.idle_there();
+            if !self.h.app.speller.as_ref().unwrap().waits() {
+                return self.h.idle_there();
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("the speller does not answer");
+    }
+
+    /// The words that are marked in the open text.
+    fn marked(&mut self, at: usize) -> Option<String> {
+        self.answers();
+        let e = &mut self.h.app.text_mut().unwrap().editor;
+        e.select(at..at);
+        self.h.idle();
+        let e = &self.h.app.tab().text().unwrap().editor;
+        e.misspelled_here().map(|r| String::from_utf16_lossy(&e.slice(r)))
+    }
+
+    fn at_word(&mut self, at: usize) -> (f32, f32) {
+        let b = self.h.app.text_mut().unwrap().editor.word_box(at..at + 2).unwrap();
+        (b.x + b.w / 2.0, b.y + b.h / 2.0)
     }
 
     /// Runs a command from the palette.
@@ -1201,4 +1251,275 @@ fn picture_time() {
         }
         println!("{size:?}: {:.1} ms a picture", start.elapsed().as_secs_f32() * 50.0);
     }
+}
+
+#[test]
+fn markdown_opens_as_the_finished_page() {
+    let mut t = Test::new("page");
+    let p = t.file("a.md", "# Title\n\nsome text\n");
+    t.open(&p);
+    let show = |t: &Test| t.h.app.tab().text().unwrap().show;
+    assert_eq!(show(&t), Show::Full);
+    assert!(t.h.has("Preview") && !t.h.has("Text editor"));
+    t.h.type_text("x");
+    t.h.clip.0 = Some("y".into());
+    t.keys("Mod+V");
+    t.keys("Mod+Z");
+    assert_eq!(t.text(), "# Title\n\nsome text\n", "nothing changes a text that does not show");
+    assert!(t.h.has("This is the preview. Press Ctrl+Shift+M to edit the text.") || cfg!(target_os = "macos"));
+    t.keys("Mod+Shift+M");
+    assert_eq!(show(&t), Show::Text);
+    t.h.type_text("x");
+    assert!(t.text().starts_with("x#"), "the text has the keyboard");
+    t.keys("Mod+Shift+M");
+    t.keys("Mod+F");
+    assert_eq!(show(&t), Show::Text, "Find shows its results in the text");
+    t.h.key(Key::Escape, Mods::default());
+
+    let p = t.file("empty.md", "");
+    t.open(&p);
+    assert_eq!(show(&t), Show::Text, "an empty file is there to be written");
+    let p = t.file("a.txt", "# text");
+    t.open(&p);
+    assert_eq!(show(&t), Show::Text);
+    t.h.app.change(|s| s.markdown_preview = false);
+    let p = t.file("b.md", "text");
+    t.open(&p);
+    assert_eq!(show(&t), Show::Text);
+}
+
+#[test]
+fn a_misspelled_word_is_marked_and_corrected() {
+    let mut t = Test::new("spelling");
+    let p = t.file("a.txt", "I recieve teh mail, teh wrold");
+    t.open(&p);
+    assert_eq!(t.marked(4).as_deref(), Some("recieve"));
+    assert_eq!(t.marked(16), None);
+    let at = t.at_word(4);
+    t.h.click_at(at);
+    // The folder pane has rows too.
+    let rows: Vec<String> = t.h.labels(Role::ListBoxOption).into_iter().filter(|l| l != "a.txt").collect();
+    assert_eq!(rows, ["receive", "relieve", "Add to dictionary", "Ignore"]);
+    t.h.click("receive");
+    assert_eq!(t.text(), "I receive teh mail, teh wrold");
+    assert!(!t.h.has("Corrections"));
+    t.keys("Mod+Z");
+    assert_eq!(t.text(), "I recieve teh mail, teh wrold", "one step back");
+
+    // The keyboard does it too, and other keys go on to the text.
+    t.marked(4);
+    t.keys("Mod+.");
+    t.h.key(Key::Right, Mods::default());
+    t.h.key(Key::Enter, Mods::default());
+    assert_eq!(t.text(), "I relieve teh mail, teh wrold");
+    t.marked(10);
+    t.keys("Mod+.");
+    assert!(t.h.has("Hmm, I don't know this word"));
+    t.h.type_text("x");
+    assert!(!t.h.has("Corrections") && t.text().contains("xteh"));
+    t.keys("Mod+Z");
+
+    // The menu of a right click has the same; both words lose their marks.
+    t.marked(0);
+    let at = t.at_word(11);
+    t.h.send(Input { mouse: at, right: true, ..Input::default() });
+    t.h.click("Ignore");
+    assert_eq!((t.marked(11), t.marked(21)), (None, None));
+    assert_eq!(t.marked(26).as_deref(), Some("wrold"));
+    t.keys("Mod+.");
+    t.h.click("Add to dictionary");
+    assert_eq!(t.marked(26), None);
+}
+
+#[test]
+fn code_and_markdown_code_are_not_checked() {
+    let mut t = Test::new("nocheck");
+    let p = t.file("a.rs", "// teh wrold\n");
+    t.open(&p);
+    assert_eq!(t.marked(4), None);
+    t.h.app.change(|s| s.markdown_preview = false);
+    let p = t.file("a.md", "teh `teh` [teh](teh)\n\n```\nteh\n```\n");
+    t.open(&p);
+    let marks: Vec<usize> = [1, 6, 12, 17, 28].into_iter().filter(|&i| t.marked(i).is_some()).collect();
+    assert_eq!(marks, [1, 12]);
+    t.h.app.change(|s| s.spelling = false);
+    assert_eq!(t.marked(1), None);
+}
+
+#[test]
+fn a_word_is_not_marked_while_it_is_typed() {
+    let mut t = Test::new("typing");
+    t.h.app.change(|s| s.suggest_words = false);
+    t.h.type_text("teh");
+    t.answers();
+    let typed = t.h.px.clone();
+    t.h.app.change(|s| s.spelling = false);
+    t.h.idle();
+    assert!(typed == t.h.px, "no mark yet");
+    t.h.app.change(|s| s.spelling = true);
+    t.h.type_text(" ");
+    t.answers();
+    let marked = t.h.px.clone();
+    t.h.app.change(|s| s.spelling = false);
+    t.h.idle();
+    assert!(marked != t.h.px, "now it is marked");
+}
+
+#[test]
+fn words_are_suggested_while_typing() {
+    let mut t = Test::new("suggest");
+    let rows = |t: &Test| t.h.labels(Role::ListBoxOption);
+    t.h.type_text("Zanzibar be");
+    assert!(rows(&t).is_empty(), "two letters are too few");
+    t.h.type_text("ca");
+    assert_eq!(rows(&t)[0], "because");
+    t.h.key(Key::Tab, Mods::default());
+    assert_eq!(t.text(), "Zanzibar because");
+    assert!(rows(&t).is_empty());
+    t.h.key(Key::Tab, Mods::default());
+    assert_eq!(t.text(), "Zanzibar because\t", "without a list Tab is a tab");
+    t.h.type_text("zan");
+    assert_eq!(rows(&t), ["zanzibar"], "words of the text come first");
+    t.h.key(Key::Escape, Mods::default());
+    t.h.type_text("z");
+    assert!(rows(&t).is_empty(), "Escape counts for the whole word");
+    t.h.type_text(" thi");
+    assert!(rows(&t).len() > 1);
+    let second = rows(&t)[1].clone();
+    t.h.key(Key::Down, Mods::default());
+    t.h.key(Key::Tab, Mods::default());
+    assert!(t.text().ends_with(&format!(" {second}")));
+    t.h.type_text(" thi");
+    t.h.key(Key::Enter, Mods::default());
+    assert!(t.text().ends_with(" thi\n") || t.text().ends_with(" thi\r\n"), "Enter is a new line");
+    t.h.type_text("xylo");
+    t.answers();
+    assert_eq!(rows(&t), ["xylophone"], "the system's dictionary, for rare words");
+    t.h.click("xylophone");
+    assert!(t.text().ends_with("xylophone"));
+    t.h.app.change(|s| s.suggest_words = false);
+    t.h.type_text(" beca");
+    assert!(rows(&t).is_empty());
+}
+
+/// Pictures of the marks and the lists: `NP_PICTURES=folder cargo test -p np-desktop word_pictures -- --ignored`.
+#[test]
+#[ignore]
+fn word_pictures() {
+    let to = PathBuf::from(std::env::var_os("NP_PICTURES").expect("NP_PICTURES"));
+    for mode in ["dark", "light"] {
+        let mut t = Test::new(&format!("words-{mode}"));
+        (t.h.size, t.h.scale) = ((1440, 840), 2.0);
+        t.h.app.change(|s| s.mode = mode.into());
+        t.h.theme = (*t.h.app.theme).clone();
+        let p = t.file("Letter.txt", "Dear Anna,\n\nI hope to recieve teh parcel tomorrow. The whole wrold is waiting for it.\n\nWith kind regards\n");
+        t.open(&p);
+        t.marked(0);
+        let at = t.at_word(24);
+        t.h.click_at(at);
+        t.h.mouse_move(t.h.place("receive"), false);
+        picture(&t.h, &to.join(format!("{mode}-correct.bmp")));
+        t.h.key(Key::Escape, Mods::default());
+        let other = t.at_word(30);
+        t.h.click_at(other);
+        picture(&t.h, &to.join(format!("{mode}-unknown.bmp")));
+        t.h.key(Key::Escape, Mods::default());
+        t.h.mouse_move(at, false);
+        picture(&t.h, &to.join(format!("{mode}-over.bmp")));
+        // Just after the word was corrected.
+        t.h.click_at(at);
+        t.h.mem.still = false;
+        t.h.click("receive");
+        for _ in 0..12 {
+            t.h.now += Duration::from_millis(12);
+            t.h.send(Input::default());
+        }
+        picture(&t.h, &to.join(format!("{mode}-fixed.bmp")));
+        t.h.mem.still = true;
+        t.h.send(Input { mouse: at, right: true, ..Input::default() });
+        picture(&t.h, &to.join(format!("{mode}-rightclick.bmp")));
+        t.h.key(Key::Escape, Mods::default());
+        t.marked(88);
+        t.h.key(Key::End, Mods { ctrl: true, ..Mods::default() });
+        t.h.type_text("Tomorrow we meet bec");
+        picture(&t.h, &to.join(format!("{mode}-finish.bmp")));
+        let p = t.file("notes.md", "# Notes\n\nSome **text** to look at.\n\n- one\n- two\n");
+        t.open(&p);
+        picture(&t.h, &to.join(format!("{mode}-page.bmp")));
+    }
+}
+
+/// The list of common words, and the way to the system's checker.
+#[cfg(windows)]
+#[test]
+fn windows_knows_the_common_words() {
+    let Some(c) = suite_platform::spell::checker().filter(|_| suite_platform::spell::english()) else { return };
+    let bad: Vec<_> = np_core::words::COMMON.split_whitespace().filter(|w| c.wrong(w)).collect();
+    assert!(bad.is_empty(), "{bad:?}");
+    assert!(c.wrong("recieve") && c.suggest("recieve").contains(&"receive".to_string()));
+    assert!(!c.wrong("привет") && !c.wrong("नमस्ते"), "no dictionary for these letters");
+}
+
+#[test]
+fn the_bubble_stays_in_the_window_and_the_fix_is_seen() {
+    let mut t = Test::new("bubble");
+    let p = t.file("a.txt", "\n".repeat(40) + "teh recieve");
+    t.open(&p);
+    t.marked(0);
+    let end = 47;
+    t.h.app.text_mut().unwrap().editor.select(end..end);
+    t.h.idle();
+    t.marked(end);
+    let at = t.at_word(end);
+    t.h.mouse_move(at, false);
+    assert_eq!(t.h.out.cursor, suite_ui::Cursor::Hand, "a marked word asks for a click");
+    t.h.click_at(at);
+    let b = t.h.out.tree.iter().find(|n| n.1.label() == Some("Corrections")).unwrap().1.bounds().unwrap();
+    assert!(b.x0 >= 0.0 && b.y0 >= 0.0 && b.x1 <= t.h.size.0 as f64 && b.y1 <= t.h.size.1 as f64, "{b:?}");
+
+    // The happy moment ends by itself.
+    t.h.mem.still = false;
+    t.h.click("receive");
+    assert!(t.h.app.suggest.cheers());
+    for _ in 0..30 {
+        t.h.now += Duration::from_millis(50);
+        t.h.idle_there();
+    }
+    assert!(!t.h.app.suggest.cheers());
+}
+
+#[test]
+fn markdown_tabs_of_an_older_version_show_as_pages_once() {
+    let mut t = Test::new("oldpages");
+    let (a, b) = (t.file("a.md", "# A"), t.file("b.md", "# B"));
+    t.open(&a);
+    t.open(&b);
+    let show = |t: &Test, i: usize| t.h.app.tabs[i].text().unwrap().show;
+    // As the older version left them: text, and one with changes.
+    t.keys("Mod+Shift+M");
+    t.h.type_text("x");
+    t.h.app.select(0);
+    t.keys("Mod+Shift+M");
+    t.h.app.state.pages = false;
+    t.restart();
+    assert_eq!((show(&t, 0), show(&t, 1)), (Show::Full, Show::Text), "the changed one stays as it is");
+
+    // From now on the user's choice counts.
+    t.h.app.select(0);
+    t.h.idle();
+    t.h.click("Edit the text");
+    assert_eq!(show(&t, 0), Show::Text);
+    t.restart();
+    assert_eq!(show(&t, 0), Show::Text);
+
+    // Going to the tab leaves it; opening the file again shows the page.
+    t.h.app.open_path(&a, None);
+    assert_eq!(show(&t, 0), Show::Text);
+    t.open(&a);
+    assert_eq!(show(&t, 0), Show::Full);
+    t.open(&b);
+    assert_eq!(show(&t, 1), Show::Text, "not while it has changes");
+    t.h.idle();
+    t.h.click("Show the finished page");
+    assert_eq!(show(&t, 1), Show::Full);
 }

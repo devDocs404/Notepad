@@ -8,6 +8,9 @@
 mod access;
 mod frame;
 mod search;
+mod spelling;
+
+pub use spelling::Spelling;
 
 use crate::doc::{lossy, Doc};
 use crate::find::Query;
@@ -203,6 +206,11 @@ pub struct Editor {
     drag_at: Option<Instant>,
     focused: bool,
     touched: Instant,
+    spelled: spelling::Spelled,
+    /// The last thing the user did was to type or delete.
+    typing: bool,
+    /// Its corner in the window. Pixels.
+    corner: (f32, f32),
 }
 
 impl Editor {
@@ -244,6 +252,9 @@ impl Editor {
             drag_at: None,
             focused: true,
             touched: Instant::now(),
+            spelled: spelling::Spelled::default(),
+            typing: false,
+            corner: (0.0, 0.0),
         };
         e.measure();
         e
@@ -301,6 +312,7 @@ impl Editor {
     pub fn insert(&mut self, text: &[u16]) {
         if !self.read_only {
             self.goal = None;
+            self.typing = false;
             self.doc.paste(text);
             self.after();
         }
@@ -362,6 +374,7 @@ impl Editor {
     /// Selects and shows.
     pub fn select(&mut self, r: Range<usize>) {
         self.goal = None;
+        self.typing = false;
         self.doc.select(r.start, r.end);
         self.after();
     }
@@ -487,6 +500,7 @@ impl Editor {
 
     fn set_focus(&mut self, on: bool) {
         self.focused = on;
+        self.typing = false;
         self.preedit = None;
         self.drag = None;
         self.touched = Instant::now();
@@ -889,6 +903,7 @@ impl Editor {
         }
         self.goal = None;
         self.doc.insert(&t);
+        self.typing = true;
         self.after();
         true
     }
@@ -905,6 +920,7 @@ impl Editor {
     }
 
     pub fn run(&mut self, cmd: Cmd, clip: &mut dyn Clipboard) {
+        self.typing = matches!(cmd, Cmd::Delete { .. });
         if self.read_only && !matches!(cmd, Cmd::Move { .. } | Cmd::Scroll(_) | Cmd::SelectAll | Cmd::Copy) {
             return;
         }
@@ -1092,6 +1108,7 @@ impl Editor {
 
     /// `clicks`: 1, or 2 for a double click, 3 for a triple one.
     fn mouse_down(&mut self, x: f32, y: f32, shift: bool, clicks: u32) {
+        self.typing = false;
         self.mouse = (x, y);
         if x >= self.size.0 - self.bar() {
             if let Some((at, len)) = self.v_thumb() {
@@ -1129,6 +1146,7 @@ impl Editor {
 
     /// A right click keeps the selection it is on; elsewhere it moves the caret, so Paste goes there.
     fn right_down(&mut self, x: f32, y: f32) {
+        self.typing = false;
         if x >= self.size.0 - self.bar() || y >= self.view_h() {
             return;
         }
@@ -1236,19 +1254,25 @@ impl Editor {
             return;
         }
         self.colored.key = key;
-        self.colored.spans.clear();
+        self.colored.spans = self.spans(kind, from..to);
+    }
+
+    /// The colored parts of these whole lines, with places in the whole text.
+    fn spans(&self, kind: Kind, lines: Range<usize>) -> Vec<syntax::Span> {
+        let (b, from, to) = (self.doc.buffer(), lines.start, lines.end);
         if to - from > MOST_COLORED {
-            return;
+            return Vec::new();
         }
+        let first = b.line_of(from);
         // `spans` reads no further up than this, so it needs no copy of the whole text.
         let mut above = LINES_ABOVE;
-        let mut start = b.line_start(shown.start.line.saturating_sub(above));
+        let mut start = b.line_start(first.saturating_sub(above));
         while from - start > MOST_COLORED {
             above /= 2;
-            start = b.line_start(shown.start.line.saturating_sub(above));
+            start = b.line_start(first.saturating_sub(above));
         }
         let spans = syntax::spans(kind, &b.slice(start..to), from - start, to - start);
-        self.colored.spans.extend(spans.into_iter().map(|(a, b, role)| (a + start, b + start, role)));
+        spans.into_iter().map(|(a, b, role)| (a + start, b + start, role)).collect()
     }
 
     /// The bracket at the caret and its partner.
@@ -1289,6 +1313,8 @@ impl Editor {
         let (first, last) = (shown[0].p, shown[shown.len() - 1].p);
         self.color(first..last);
         self.mark(first.start..last.end);
+        self.spell(self.doc.buffer().line_start(first.line)..self.doc.line(last.line).0.end);
+        let wrong = self.misspelled();
         let pair = self.bracket_pair();
         let code = self.syntax.map(|(_, s)| [c.editor_text, s.tag, s.string, s.constant, s.comment, s.keyword, s.entity, s.variable]);
         let gutter = self.gutter();
@@ -1345,6 +1371,9 @@ impl Editor {
                         fill(out, x + a, y + self.baseline + line_w * 2.0, b - a, line_w, c.editor_text);
                     }
                     continue;
+                }
+                for (a, b) in boxes(row, p.start, &wrong) {
+                    spelling::wave(out, (x + a, x + b), y + self.baseline + 3.0 * self.scale, self.scale, c.error);
                 }
                 for (a, b) in boxes(row, p.start, self.hits()) {
                     out.frame(Rect::new(x + a, y, b - a, self.row_h), 0.0, line_w, c.accent);

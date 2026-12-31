@@ -8,6 +8,8 @@ mod find;
 mod folder;
 mod settings;
 mod settings_tab;
+mod spell;
+mod suggest;
 mod takeover;
 mod themes;
 mod window;

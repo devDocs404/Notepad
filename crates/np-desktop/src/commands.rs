@@ -49,6 +49,7 @@ commands! {
     Goto "edit.goto" "Go to line..." "Mod+G";
     TimeDate "edit.time_date" "Insert time and date" "F5";
     Duplicate "edit.duplicate_line" "Duplicate line" "Mod+D";
+    CorrectWord "edit.correct_word" "Correct the word" "Mod+.";
     FormatJson "edit.format_json" "Format JSON" "Shift+Alt+F";
     ZoomIn "view.zoom_in" "Zoom in" "Mod+= Mod++";
     ZoomOut "view.zoom_out" "Zoom out" "Mod+-";
@@ -63,6 +64,8 @@ commands! {
     Reveal "view.reveal_file" "Show the file in the folder pane" "";
     Preview "view.preview" "Preview" "Mod+Shift+M";
     SplitPreview "view.split_preview" "Preview side by side" "Mod+Alt+M";
+    Spelling "view.check_spelling" "Check spelling" "";
+    SuggestWords "view.suggest_words" "Suggest words" "";
     FollowTail "view.follow_tail" "Follow new lines" "";
     NextTab "view.next_tab" "Next tab" "Mod+Tab";
     PreviousTab "view.previous_tab" "Previous tab" "Mod+Shift+Tab";
@@ -117,6 +120,9 @@ impl Command {
             Goto => "Jumps to a line by its number.",
             TimeDate => "Types the current time and date where the cursor is.",
             Duplicate => "Copies the current line below itself.",
+            CorrectWord => "Shows corrections for the marked word at the cursor.",
+            Spelling => "Marks misspelled words. Click one for corrections.",
+            SuggestWords => "Offers words while you type. Tab takes one, Escape closes them.",
             FormatJson => "Lays out JSON data so that it is easy to read.",
             ZoomIn => "Makes the text larger. Ctrl and the mouse wheel do it too.",
             ZoomOut => "Makes the text smaller.",
@@ -148,7 +154,7 @@ pub const MENUS: &[(&str, Icon, &[Option<Command>])] = {
         ("File", Icon::File, &[Some(New), Some(NewWindow), Some(MoveTab), Some(ReopenTab), None, Some(Open), Some(OpenFolder), Some(Recent), None, Some(Save), Some(SaveAs), Some(SaveAll), None, Some(Print), None, Some(CloseTab), Some(CloseWindow)]),
         ("Edit", Icon::Pencil, &[Some(Undo), Some(Redo), None, Some(Cut), Some(Copy), Some(Paste), Some(Delete), Some(SelectAll), None, Some(Find), Some(Replace), Some(Goto)]),
         ("View", Icon::Eye, &[Some(FolderPane), Some(Preview), Some(SplitPreview), Some(FocusMode), None, Some(Wrap), Some(LineNumbers), Some(Syntax), None, Some(ZoomIn), Some(ZoomOut), Some(ZoomReset)]),
-        ("Tools", Icon::Tools, &[Some(Palette), None, Some(TimeDate), Some(Duplicate), Some(FormatJson), None, Some(FollowTail)]),
+        ("Tools", Icon::Tools, &[Some(Palette), None, Some(Spelling), Some(CorrectWord), Some(SuggestWords), None, Some(TimeDate), Some(Duplicate), Some(FormatJson), None, Some(FollowTail)]),
         ("Settings", Icon::Settings, &[Some(Settings), None, Some(Theme), Some(DarkMode), Some(NewTheme), None, Some(Updates), Some(About)]),
     ]
 };

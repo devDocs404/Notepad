@@ -115,6 +115,12 @@ fn text<T>(r: std::io::Result<T>) -> Result<T, String> {
 }
 
 impl Host for System {
+    fn speller(&mut self) -> Option<crate::spell::Make> {
+        cfg!(windows).then(|| Box::new(suite_platform::spell::checker) as _)
+    }
+    fn english(&self) -> bool {
+        suite_platform::spell::english()
+    }
     fn window(&mut self, act: WindowAct) {
         let Some(w) = System::window(self) else { return };
         #[cfg(windows)]

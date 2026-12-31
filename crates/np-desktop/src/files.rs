@@ -258,7 +258,8 @@ impl App {
         let (s, theme, focus) = (&self.settings, self.theme.clone(), self.focus_mode);
         for t in &mut self.tabs {
             let kind = t.path.as_ref().and_then(|p| syntax::kind(&p.to_string_lossy()));
-            let wrap = if t.is_code() { s.wrap_code } else { s.wrap };
+            let code = t.is_code();
+            let wrap = if code { s.wrap_code } else { s.wrap };
             if let Body::Text(d) = &mut t.body {
                 d.editor.set_font_size(s.size as f32 * t.zoom as f32 / 100.0);
                 d.editor.set_line_height(s.line_height as f32);
@@ -267,6 +268,8 @@ impl App {
                 d.editor.set_line_numbers(s.line_numbers && !focus);
                 d.editor.set_read_only(d.read_only);
                 d.editor.set_syntax(kind.filter(|_| s.syntax), theme.syntax);
+                let by = self.speller.clone().filter(|_| s.spelling && !code && !d.read_only);
+                d.editor.set_spelling(by.map(|b| b as _), kind == Some(syntax::Kind::Markdown));
             }
         }
     }
@@ -288,7 +291,7 @@ impl App {
             path.set_extension("txt");
         }
         if path.exists() {
-            self.open_path(&path, forced);
+            self.open_file(&path, forced);
         } else {
             let text = format!("Cannot find the {} file.\n\nDo you want to create a new file?", path.display());
             self.dialog(NAME, text, vec![("Create", Act::Create(path)), ("Cancel", Act::Nothing)]);
@@ -311,6 +314,12 @@ impl App {
     }
 
     /// Opens a file in its own tab: goes to it when it is open, and uses up an empty Untitled tab.
+    /// The user opens this file, and does not just go to its tab: the page shows again too.
+    pub fn open_file(&mut self, path: &Path, forced: Option<Encoding>) {
+        self.open_path(path, forced);
+        self.show_page(self.current);
+    }
+
     pub fn open_path(&mut self, path: &Path, forced: Option<Encoding>) {
         let same = |t: &Tab| t.path.as_deref().is_some_and(|p| p == path || cfg!(not(target_os = "linux")) && lossy(p).eq_ignore_ascii_case(&lossy(path)));
         if let Some(i) = self.tabs.iter().position(same) {
@@ -329,6 +338,7 @@ impl App {
                 let t = self.tab();
                 let old = (t.unsupported() || self.tabs.len() == 1 && t.untouched()).then_some(t.id);
                 self.push(Some(path.into()), body);
+                self.show_page(self.current);
                 if let Some(i) = old.and_then(|id| self.index(id)) {
                     self.tabs.remove(i);
                     self.select(self.tabs.len() - 1);
@@ -868,11 +878,41 @@ impl App {
             self.tabs.push(t);
         }
         self.current = active.min(self.tabs.len().saturating_sub(1));
+        if !std::mem::replace(&mut self.state.pages, true) {
+            for i in 0..self.tabs.len() {
+                self.show_page(i);
+            }
+            self.save_state();
+        }
         self.message_clear();
         self.configure_tabs();
     }
 
     // ------------------------------------------------------------ in the tab
+
+    /// A Markdown file that was just opened shows as the finished page. Not an empty one, which is there
+    /// to be written, and not one that is being changed.
+    fn show_page(&mut self, i: usize) {
+        let t = &mut self.tabs[i];
+        if self.settings.markdown_preview && t.is_markdown() && !t.modified() {
+            if let Body::Text(d) = &mut t.body {
+                if d.show == Show::Text && d.editor.length() > 0 {
+                    d.show = Show::Full;
+                }
+            }
+        }
+    }
+
+    /// The tab shows the finished page and not its text.
+    pub(crate) fn only_preview(&self) -> bool {
+        self.tab().is_markdown() && self.tab().text().is_some_and(|d| d.show == Show::Full)
+    }
+
+    pub(crate) fn say_preview(&mut self) {
+        let keys = self.keys.text(crate::commands::Command::Preview);
+        let how = if keys.is_empty() { "Click Preview below".into() } else { format!("Press {keys}") };
+        self.say(format!("This is the preview. {how} to edit the text."));
+    }
 
     pub(crate) fn toggle_preview(&mut self, to: Show) {
         let i = self.current;
@@ -930,6 +970,7 @@ impl App {
         }
         let menu = d.show != Show::Full && ui.input.right && ui.mouse_in(left);
         let mut event = None;
+        let mut typed = false;
         if let Some(p) = right {
             let rev = d.editor.revision();
             if d.preview.is_none() || rev != d.preview_rev {
@@ -953,7 +994,13 @@ impl App {
                 m.set_scroll_fraction(at);
             }
             ui.begin("preview", suite_ui::accesskit::Role::Group, "Preview", p);
+            if d.show == Show::Full && ui.enabled && std::mem::take(&mut self.focus_text) {
+                // So the arrow keys scroll it at once.
+                let id = ui.id("document");
+                ui.set_focus(Some(id));
+            }
             event = m.frame(ui, p);
+            typed = d.show == Show::Full && ui.enabled && !ui.input.text.trim().is_empty();
             ui.end();
         }
         if d.show == Show::Split {
@@ -962,6 +1009,11 @@ impl App {
                 self.state.split = ((left.w + by) / r.w).clamp(0.2, 0.8);
                 ui.out.again = true;
             }
+        }
+        if typed {
+            ui.input.text.clear();
+            self.say_preview();
+            ui.out.again = true;
         }
         if changed {
             self.save_at = Some(now + Duration::from_secs(2));
@@ -985,15 +1037,17 @@ impl App {
         let Some(d) = self.tab().text() else { return };
         let (none, fixed) = (d.editor.selection().is_empty(), d.read_only);
         let item = |c: crate::commands::Command, disabled, separate| (MenuItem { disabled, separate, ..MenuItem::new(c.label(), self.keys.text(c)) }, Act::Run(c));
-        let items = vec![
-            item(Undo, fixed, false),
+        let mut items = self.corrections();
+        let first = !items.is_empty();
+        items.extend([
+            item(Undo, fixed, first),
             item(Cut, none || fixed, true),
             item(Copy, none, false),
             item(Paste, fixed, false),
             item(Delete, none || fixed, false),
             item(SelectAll, false, true),
             item(Find, false, false),
-        ];
+        ]);
         self.menu("Text", ui.input.mouse, items);
         ui.out.again = true;
     }

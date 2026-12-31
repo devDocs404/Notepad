@@ -30,8 +30,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
-# Only for the recycle bin, where the system has to call back into us before it deletes, and the taskbar's recent files.
-windows = { version = "0.62", features = ["Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem"] }
+# Only for the recycle bin, where the system has to call back into us before it deletes, the taskbar's recent files, and the spell checker.
+windows = { version = "0.62", features = ["Win32_Globalization", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem"] }
 windows-core = "0.62"
 
 [target.'cfg(unix)'.dependencies]

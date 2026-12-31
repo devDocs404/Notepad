@@ -2,6 +2,11 @@
 
 <!-- Newest on top. Format: `YYYY-MM-DD — version: what changed`. -->
 
+- 2026-12-31 — 0.22.0:
+  - **Markdown opens as the finished page**: `.md` files show their preview at once, also the ones still open from an older version. A button at the top right, or `Ctrl+Shift+M`, switches to the text and back. Empty files and files with unsaved changes stay text. Settings can turn it off.
+  - **Spell check**: misspelled words get a soft wavy line. Click one, or press `Ctrl+.`, for corrections, *Add to dictionary* and *Ignore*; a right-click has them too. It uses the checker of Windows, offline and in your languages, and leaves out code. Windows only so far.
+  - **Word suggestions**: after three letters, a small row offers words from your text and common English words. `Tab` takes one, `Esc` closes the row.
+  - Spell check and suggestions each have a switch in the *Tools* menu and in Settings.
 - 2026-12-31 — 0.21.0:
   - **A tab goes back into another window**: drop it on that window's tabs, or right-click it and choose *Move to the other window*. A window with only one tab can be dropped there too. Unsaved text goes with it. Windows only so far.
   - **Small movements**: tabs grow, shrink and slide into place, a dragged tab follows the mouse, and the line of the current tab slides to the new one. Buttons fade and press in, menus and questions fade in, the folder pane and Find slide open and closed, and switches slide.

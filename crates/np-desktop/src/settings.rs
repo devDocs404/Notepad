@@ -38,6 +38,10 @@ pub struct Settings {
     pub unsupported: String,
     pub restore: bool,
     pub check_updates: bool,
+    pub spelling: bool,
+    pub suggest_words: bool,
+    /// Markdown files open as the finished page.
+    pub markdown_preview: bool,
 }
 
 impl Default for Settings {
@@ -67,6 +71,9 @@ impl Default for Settings {
             unsupported: "dim".into(),
             restore: true,
             check_updates: true,
+            spelling: true,
+            suggest_words: true,
+            markdown_preview: true,
         }
     }
 }
@@ -107,6 +114,10 @@ pub const ITEMS: &[Item] = &[
     item("", "word_wrap_code", TEXT, "Word wrap in code files", Kind::Switch(|s| &mut s.wrap_code)),
     item("", "line_numbers", TEXT, "Line numbers", Kind::Switch(|s| &mut s.line_numbers)),
     item("", "syntax_colors", TEXT, "Color the code", Kind::Switch(|s| &mut s.syntax)),
+    // The other systems have no checker here yet.
+    #[cfg(windows)]
+    item("", "check_spelling", TEXT, "Mark misspelled words", Kind::Switch(|s| &mut s.spelling)),
+    item("", "suggest_words", TEXT, "Suggest words while you type", Kind::Switch(|s| &mut s.suggest_words)),
     item("font", "face", TEXT, "Font", Kind::Font(|s| &mut s.face)),
     item("font", "size", TEXT, "Font size", Kind::Number(|s| &mut s.size, 5.0, 72.0)),
     item("font", "line_height", TEXT, "Line height", Kind::Number(|s| &mut s.line_height, 1.0, 2.5)),
@@ -123,6 +134,7 @@ pub const ITEMS: &[Item] = &[
     item("appearance", "menu_bar", LOOK, "Menu bar", Kind::Switch(|s| &mut s.menu_bar)),
     item("", "status_bar", LOOK, "Status bar", Kind::Switch(|s| &mut s.status_bar)),
     item("", "restore_session", FILES, "Reopen tabs and unsaved text at the next start", Kind::Switch(|s| &mut s.restore)),
+    item("", "markdown_preview", FILES, "Open Markdown files as the finished page", Kind::Switch(|s| &mut s.markdown_preview)),
     item("", "format_json", FILES, "Format minified JSON when it opens", Kind::Switch(|s| &mut s.format_json)),
     item("", "show_hidden_files", FILES, "Show hidden files in the folder pane", Kind::Switch(|s| &mut s.show_hidden)),
     item("", "unsupported_files", FILES, "Files that Notepad can't show, in the folder pane", Kind::Choice(&[("dim", "Show them fainter"), ("hide", "Hide them")], |s| &mut s.unsupported)),
@@ -194,11 +206,13 @@ pub struct State {
     pub match_case: bool,
     pub whole_word: bool,
     pub regex: bool,
+    /// The Markdown tabs of an older version, which knew no such default, were shown as pages.
+    pub pages: bool,
 }
 
 impl Default for State {
     fn default() -> State {
-        State { window: (1000.0, 700.0), maximized: false, pane: true, pane_width: 240.0, folder: None, split: 0.5, recent: Vec::new(), pins: Vec::new(), match_case: false, whole_word: false, regex: false }
+        State { window: (1000.0, 700.0), maximized: false, pane: true, pane_width: 240.0, folder: None, split: 0.5, recent: Vec::new(), pins: Vec::new(), match_case: false, whole_word: false, regex: false, pages: false }
     }
 }
 
@@ -219,6 +233,7 @@ impl State {
                 ("match_case", Value::Bool(b)) => s.match_case = b,
                 ("whole_word", Value::Bool(b)) => s.whole_word = b,
                 ("regex", Value::Bool(b)) => s.regex = b,
+                ("markdown_pages", Value::Bool(b)) => s.pages = b,
                 (_, Value::Str(p)) if e.section == "recent" => s.recent.push(p.into()),
                 (_, Value::Str(p)) if e.section == "pinned" => s.pins.push(p.into()),
                 _ => {}
@@ -243,6 +258,7 @@ impl State {
         put("match_case", Value::Bool(self.match_case));
         put("whole_word", Value::Bool(self.whole_word));
         put("regex", Value::Bool(self.regex));
+        put("markdown_pages", Value::Bool(self.pages));
         for (name, list) in [("pinned", &self.pins), ("recent", &self.recent)] {
             out.push_str(&format!("\n[{name}]\n"));
             for (i, p) in list.iter().enumerate() {

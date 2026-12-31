@@ -20,6 +20,7 @@ impl Editor {
         let (x, y) = (px.x.round(), px.y.round());
         let px = Rect::new(x, y, px.right().round() - x, px.bottom().round() - y);
         self.resize(px.w as u32, px.h as u32, ui.scale);
+        self.corner = (x, y);
         let before = self.doc.rev;
         let now = ui.input.now;
 

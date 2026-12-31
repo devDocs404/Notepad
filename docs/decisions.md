@@ -9,7 +9,7 @@ The first lines were taken from the repo on 2026-12-27.
 - (replaced) Settings live in Notepad's own registry key | the real Windows Notepad is never touched
 - Markdown preview is read-only and loads no remote images | works offline
 - Document viewers use Windows components or small pure-Rust crates | no heavy runtimes
-- No formatting toolbar, Copilot or spell check | intentionally left out
+- (replaced) No formatting toolbar, Copilot or spell check | intentionally left out
 - 2026-12-27: Target Windows, macOS and Linux | replace the built-in Notepad on every desktop
 - 2026-12-27: UI code must be modular, so themes and UI can later be shared and synced with the other suite apps | one look across the suite
 - 2026-12-27: Own light UI layer (winit, softbuffer, cosmic-text, AccessKit) instead of GPUI; still no Electron or WebView. Win32 stays until it reaches parity | smallest download, one UI for three systems
@@ -33,3 +33,7 @@ The first lines were taken from the repo on 2026-12-27.
 - 2026-12-31: The folder pane looks every 2 seconds, on another thread, for files that came or went; no watcher library | same on all systems, no dependency
 - 2026-12-31: Settings have pages, and the accent is picked from the six suite colors or typed | one long list was hard to use
 - 2026-12-31: Twelve small movements (tabs, buttons, menus, questions, panes, switches, saving, Find), 0.1 to 0.2 seconds, one pulse 0.35; only drawn, the mouse and screen readers meet everything at its final place; off when the system shows no animations | the user picked them all; it must still feel fast
+- 2026-12-31: Markdown files open as the finished page, with a switch in Settings; empty files stay text, unchanged tabs of an older version become pages once, opening the file again shows the page, and a button at the top right switches | the user expected the preview
+- 2026-12-31: Spell check with the checker of Windows, not in code; corrections on a click, a right click or Ctrl+. Windows first. Still no formatting toolbar or Copilot | the user asked for it; no dictionary to ship
+- 2026-12-31: Word suggestions from the text, a built-in list of common English words, then the Windows dictionary; Tab takes one | the user asked for it; offline, and Windows alone does not find "because" for "beca"
+- 2026-12-31: Corrections come in a speech bubble with a small face, suggestions as one slim row of three; a corrected word glows for a second | the user wanted it nicer and a little cute, and five rows covered the text
