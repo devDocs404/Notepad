@@ -79,7 +79,8 @@ fn finish(app: &App, t: &[u16], at: usize, typed: &str) -> Vec<Row> {
         }
     }
     if !code && app.english {
-        out.extend(words::common(typed));
+        // The list has "behaviour" and "behavior": only what is right in the user's own English.
+        out.extend(words::common(typed).into_iter().filter(|w| !app.speller.as_ref().is_some_and(|s| s.wrong(w))).take(FINISH));
     }
     let mut seen = Vec::new();
     out.retain(|w| !seen.contains(w) && { seen.push(w.clone()); true });

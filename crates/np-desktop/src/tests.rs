@@ -38,7 +38,7 @@ struct Words;
 
 impl suite_platform::spell::Checker for Words {
     fn wrong(&self, word: &str) -> bool {
-        ["recieve", "teh", "wrold"].contains(&word)
+        ["recieve", "teh", "wrold", "neighbour", "neighbourhood"].contains(&word)
     }
     fn suggest(&self, word: &str) -> Vec<String> {
         let of = match word {
@@ -1397,6 +1397,9 @@ fn words_are_suggested_while_typing() {
     assert_eq!(rows(&t), ["xylophone"], "the system's dictionary, for rare words");
     t.h.click("xylophone");
     assert!(t.text().ends_with("xylophone"));
+    t.h.type_text(" neighb");
+    t.answers();
+    assert_eq!(rows(&t), ["neighbor", "neighborhood"], "not the spelling that would be marked as wrong");
     t.h.app.change(|s| s.suggest_words = false);
     t.h.type_text(" beca");
     assert!(rows(&t).is_empty());
@@ -1454,7 +1457,9 @@ fn word_pictures() {
 #[test]
 fn windows_knows_the_common_words() {
     let Some(c) = suite_platform::spell::checker().filter(|_| suite_platform::spell::english()) else { return };
-    let bad: Vec<_> = np_core::words::COMMON.split_whitespace().filter(|w| c.wrong(w)).collect();
+    // Right in British or in American English only.
+    let either = "behavio defen favo labo licen neighbo organi programme reali recogni cent colo hono judg theat travel cancelled";
+    let bad: Vec<_> = np_core::words::COMMON.split_whitespace().filter(|w| c.wrong(w) && !either.split(' ').any(|e| w.starts_with(e))).collect();
     assert!(bad.is_empty(), "{bad:?}");
     assert!(c.wrong("recieve") && c.suggest("recieve").contains(&"receive".to_string()));
     assert!(!c.wrong("привет") && !c.wrong("नमस्ते"), "no dictionary for these letters");
